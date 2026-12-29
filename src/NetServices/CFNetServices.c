@@ -1734,6 +1734,16 @@ CFNetServiceCreate(CFAllocatorRef alloc, CFStringRef domain, CFStringRef type, C
 }
 
 
+/* Modified for pearOS: added (not in Apple's release) */
+SInt32 CFNetServiceGetPortNumber(CFNetServiceRef theService) {
+	__CFNetService* s = (__CFNetService*)theService;
+	__CFSpinLock(&(s->_lock));
+	SInt32 port = (SInt32)s->_port;
+	__CFSpinUnlock(&(s->_lock));
+	return port;
+}
+
+
 /* extern */ CFNetServiceRef
 CFNetServiceCreateCopy(CFAllocatorRef alloc, CFNetServiceRef service) {
 	

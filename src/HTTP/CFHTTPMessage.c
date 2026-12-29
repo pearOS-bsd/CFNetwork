@@ -346,7 +346,9 @@ UInt8 *_CFURLPortionForRequest(CFAllocatorRef alloc, CFURLRef url, Boolean useCo
         // First byte is the byte of the path....
         CFRange pathWithSeparators;
         urlRg = CFURLGetByteRangeForComponent(absURL, kCFURLComponentPath, &pathWithSeparators);
-        if (!urlRg.location == kCFNotFound || urlRg.length == 0) {
+        if (pathWithSeparators.location == kCFNotFound) {	/* Modified for pearOS: an opaque URL: all of it (never write before the buffer) */
+            urlRg = CFRangeMake(0, length);
+        } else if (urlRg.location == kCFNotFound || urlRg.length == 0) {
             *(urlBytes + pathWithSeparators.location - 1) = '/';
             prependedSlash = TRUE;
             urlRg = pathWithSeparators;
@@ -377,6 +379,9 @@ static CFStringRef createRequestLine(CFAllocatorRef alloc, CFStringRef method, C
     line = CFStringCreateMutableCopy(alloc, 0, method);
     CFStringAppendCString(line, " ", kCFStringEncodingASCII);
 
+    /* Modified for pearOS: CONNECT names "host:port" */
+    if (CFStringCompare(method, CFSTR("CONNECT"), kCFCompareCaseInsensitive) == kCFCompareEqualTo)
+        useCompleteURL = TRUE;
     urlPortion = _CFURLPortionForRequest(alloc, url, useCompleteURL, &urlBytes, sizeof(buf)/sizeof(UInt8), &freeBytes);
     CFStringAppendCString(line, (const char*)urlPortion, kCFStringEncodingISOLatin1);
     if (freeBytes) CFAllocatorDeallocate(alloc, urlBytes);

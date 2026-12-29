@@ -78,6 +78,7 @@ CONST_STRING_DECL(kCFStreamPropertyShouldCloseNativeSocket, "kCFStreamPropertySh
 CONST_STRING_DECL(_kCFStreamPropertySocketPeerName, "_kCFStreamPropertySocketPeerName")
 
 CONST_STRING_DECL(kCFStreamPropertySSLPeerCertificates, "kCFStreamPropertySSLPeerCertificates")
+extern const CFStringRef kCFStreamPropertySSLPeerTrust;	/* Modified for pearOS: constants.c */
 CONST_STRING_DECL(_kCFStreamPropertySSLClientCertificates, "_kCFStreamPropertySSLClientCertificates")
 CONST_STRING_DECL(_kCFStreamPropertySSLClientCertificateState, "_kCFStreamPropertySSLClientCertificateState")
 CONST_STRING_DECL(kCFStreamPropertySSLSettings, "kCFStreamPropertySSLSettings")
@@ -1023,11 +1024,15 @@ _SocketStreamWrite(CFWriteStreamRef stream, const UInt8* buffer, CFIndex bufferL
 					/* Unlock the context to allow things to fire */
 					__CFSpinUnlock(&ctxt->_lock);
 					
-					/* Run the run loop for a poll (0.0) */
-					CFRunLoopRunInMode(_kCFStreamSocketWritePrivateMode, interval, FALSE);
+					/* Modified for pearOS: in slices; today's CFSocket can lose the write callback enabled from a handshake's own callback */
+					CFRunLoopRunInMode(_kCFStreamSocketWritePrivateMode, interval > 0.05 ? 0.05 : interval, FALSE);
 					
 					/* Lock the context back up. */
 					__CFSpinLock(&ctxt->_lock);
+					
+					if (ctxt->_socket && __CFBitIsSet(ctxt->_flags, kFlagBitOpenComplete) && !__CFBitIsSet(ctxt->_flags, kFlagBitHasHandshakes) &&
+						_CFSocketCan(ctxt->_socket, kSelectModeWrite))
+						__CFBitSet(ctxt->_flags, kFlagBitCanWrite);
 					
 				} while (!ctxt->_error.error &&
 						 !__CFBitIsSet(ctxt->_flags, kFlagBitCanWrite) &&
@@ -1260,8 +1265,12 @@ _SocketStreamCopyProperty(CFTypeRef stream, CFStringRef propertyName, _CFSocketS
 	/* Must be some other type that takes a little more work to produce. */
 	if (!property) {
 		
+		/* Modified for pearOS: the public port number property */
+		if (CFEqual(kCFStreamPropertySocketRemotePortNumber, propertyName))
+			property = CFDictionaryGetValue(ctxt->_properties, _kCFStreamPropertySocketRemotePort);
+		
 		/* Client wants the far end host's name. */
-		if (CFEqual(kCFStreamPropertySocketRemoteHostName, propertyName)) {
+		else if (CFEqual(kCFStreamPropertySocketRemoteHostName, propertyName)) {
 			
 			/* Attempt to get the CFHostRef used for connecting. */
 			CFTypeRef host = CFDictionaryGetValue(ctxt->_properties, kCFStreamPropertySocketRemoteHost);
@@ -1304,14 +1313,22 @@ _SocketStreamCopyProperty(CFTypeRef stream, CFStringRef propertyName, _CFSocketS
 				result = CFHTTPMessageCreateEmpty(CFGetAllocator(stream), FALSE); 
 		}
 		
-		else if (CFEqual(kCFStreamPropertySSLPeerCertificates, propertyName)) {
+		/* Modified for pearOS: SSLGetPeerCertificates answers nothing today; the certificates come from the trust object */
+		else if (CFEqual(kCFStreamPropertySSLPeerCertificates, propertyName) || CFEqual(kCFStreamPropertySSLPeerTrust, propertyName)) {
 			
 			CFDataRef wrapper = (CFDataRef)CFDictionaryGetValue(ctxt->_properties, kCFStreamPropertySocketSSLContext);
-			if (wrapper) {
-				if (SSLGetPeerCertificates(*((SSLContextRef*)CFDataGetBytePtr(wrapper)), (CFArrayRef*)&result) && result) {
-					CFRelease(result);
-					result = NULL;
+			SecTrustRef trust = NULL;
+			if (wrapper && !SSLCopyPeerTrust(*((SSLContextRef*)CFDataGetBytePtr(wrapper)), &trust) && trust) {
+				if (CFEqual(kCFStreamPropertySSLPeerTrust, propertyName))
+					result = CFRetain(trust);
+				else {
+					CFIndex i, n = SecTrustGetCertificateCount(trust);
+					CFMutableArrayRef certs = CFArrayCreateMutable(CFGetAllocator(stream), n, &kCFTypeArrayCallBacks);
+					for (i = 0; i < n; i++)
+						CFArrayAppendValue(certs, SecTrustGetCertificateAtIndex(trust, i));
+					result = certs;
 				}
+				CFRelease(trust);
 			}
 		}
 
@@ -5274,7 +5291,7 @@ _PerformCONNECTHandshake_NoLock(_CFSocketStreamContext* ctxt) {
 				** Create the "CONNECT" request.  Default HTTP version is 1.0 if none specified.
 				** NOTE there are actually some servers which will fail if 1.1 is used.
 				*/
-				request = CFHTTPMessageCreateRequest(alloc, _kCFStreamCONNECTMethod, url, version ? version : kCFHTTPVersion1_0);
+				request = CFHTTPMessageCreateRequest(alloc, _kCFStreamCONNECTMethod, url, version ? version : kCFHTTPVersion1_1);	/* Modified for pearOS: 1.1, as macOS 26.7.2 */
 			
 				CFRelease(url);
 			
@@ -5316,6 +5333,9 @@ _PerformCONNECTHandshake_NoLock(_CFSocketStreamContext* ctxt) {
 				CFHTTPMessageSetHeaderFieldValue(request, _kCFStreamHostHeader, name);
 				CFHTTPMessageSetHeaderFieldValue(request, _kCFStreamUserAgentHeader, _CFNetworkUserAgentString());
 			}
+			/* Modified for pearOS: macOS 26.7.2 asks to keep the connection */
+			CFHTTPMessageSetHeaderFieldValue(request, CFSTR("Connection"), CFSTR("keep-alive"));
+			CFHTTPMessageSetHeaderFieldValue(request, CFSTR("Proxy-Connection"), CFSTR("keep-alive"));
 			
 			CFRelease(name);
 			
@@ -6245,10 +6265,8 @@ _SocketStreamSecuritySetInfo_NoLock(_CFSocketStreamContext* ctxt, CFDictionaryRe
 		
 		/* Figure out the correct security level to set and set it. */
         value = CFDictionaryGetValue(settings, kCFStreamSSLLevel);
-        if ((!value || CFEqual(value, kCFStreamSocketSecurityLevelNegotiatedSSL)) && SSLSetProtocolVersion(security, kTLSProtocol1))
-            break;
-
-        else if (value) {
+        /* Modified for pearOS: the negotiated level leaves Secure Transport its default (TLS 1.2); SSLSetProtocolVersion(kTLSProtocol1) would cap it */
+        if (value) {
                 
             if (CFEqual(value, kCFStreamSocketSecurityLevelNone)) {
                 SSLDisposeContext(security);

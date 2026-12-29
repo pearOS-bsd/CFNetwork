@@ -450,6 +450,7 @@ static void service(void) {
 F(void, CFStreamCreatePairWithSocketToCFHost, CFAllocatorRef, CFTypeRef, SInt32, CFReadStreamRef *, CFWriteStreamRef *);
 static int listener, mode;	/* 0 echo "pong", 1 HTTP CONNECT proxy, 2 SOCKS 5 */
 static int port;
+static char server_read[8];	/* printed by the client, so the order of the lines is fixed */
 static void *serve(void *x) {
 	for (;;) {
 		int c = accept(listener, NULL, NULL);
@@ -473,7 +474,7 @@ static void *serve(void *x) {
 			write(c, "HTTP/1.0 200 Connection established\r\n\r\n", 39);
 		}
 		n = read(c, b, 4);
-		if (n > 0) printf("server read %.*s\n", (int)n, b);
+		if (n > 0) snprintf(server_read, sizeof(server_read), "%.*s", (int)n, b);
 		write(c, "pong", 4);
 		close(c);
 	}
@@ -503,6 +504,8 @@ static void exchange(CFReadStreamRef in, CFWriteStreamRef out) {
 	CFIndex n = 0, got;
 	while ((got = CFReadStreamRead(in, b + n, sizeof(b) - n)) > 0) n += got;
 	printf("read %ld %.*s end %ld\n", (long)n, (int)n, b, (long)got);
+	printf("server read %s\n", server_read);
+	server_read[0] = 0;
 	state("after read", in, out);
 }
 static volatile int events_done;
@@ -524,6 +527,25 @@ static void pair(CFTypeRef h, int p, CFReadStreamRef *in, CFWriteStreamRef *out)
 	CFStreamCreatePairWithSocketToCFHost_(NULL, h, p, in, out);
 	CFReadStreamSetProperty(*in, kCFStreamPropertyShouldCloseNativeSocket, kCFBooleanTrue);
 }
+static void fail_event(CFReadStreamRef s, CFStreamEventType type, void *info) {
+	printf("event %lu\n", (unsigned long)type);
+	if (type == kCFStreamEventErrorOccurred) {
+		CFStreamError e = CFReadStreamGetError(s);
+		printf("stream error %ld/%d\n", (long)e.domain, (int)e.error);
+		show("error", CFReadStreamCopyError(s));
+		events_done = 1;
+	}
+}
+static void failure(CFReadStreamRef in, CFWriteStreamRef out) {
+	CFStreamClientContext ctx = { 0, 0, 0, 0, 0 };
+	events_done = 0;
+	CFReadStreamSetClient(in, kCFStreamEventOpenCompleted | kCFStreamEventErrorOccurred, fail_event, &ctx);
+	CFReadStreamScheduleWithRunLoop(in, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+	printf("open %d %d\n", CFReadStreamOpen(in), CFWriteStreamOpen(out));
+	spin(8, &events_done);
+	printf("status %ld\n", (long)CFReadStreamGetStatus(in));
+	CFReadStreamClose(in); CFWriteStreamClose(out);
+}
 static void stream(void) {
 	L(CFStreamCreatePairWithSocketToCFHost);
 	host_functions();
@@ -535,7 +557,12 @@ static void stream(void) {
 	pair(h, port, &in, &out);
 	state("new", in, out);
 	exchange(in, out);
-	show("remote port set", CFReadStreamCopyProperty(in, kCFStreamPropertySocketRemotePortNumber));
+	{
+		CFNumberRef n = CFReadStreamCopyProperty(in, kCFStreamPropertySocketRemotePortNumber);
+		int v = -1;
+		if (n) CFNumberGetValue(n, kCFNumberIntType, &v);
+		printf("remote port %s\n", v == port ? "right" : v < 0 ? "absent" : "wrong");
+	}
 	CFTypeRef rh = CFReadStreamCopyProperty(in, K(kCFStreamPropertySocketRemoteHost));
 	show("remote host", rh ? CFHostGetNames_(rh, NULL) : NULL);
 	CFDataRef native = CFReadStreamCopyProperty(in, kCFStreamPropertySocketNativeHandle);
@@ -554,18 +581,16 @@ static void stream(void) {
 	CFWriteStreamScheduleWithRunLoop(out, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
 	CFReadStreamOpen(in); CFWriteStreamOpen(out);
 	spin(10, &events_done);
-	printf("wrote %d\n", wrote);
+	printf("wrote %d server read %s\n", wrote, server_read);
+	server_read[0] = 0;
 	CFReadStreamClose(in); CFWriteStreamClose(out);
 
 	printf("== refused\n");
 	pair(h, 1, &in, &out);
-	exchange(in, out);
-	show("error", CFReadStreamCopyError(in));
-
+	failure(in, out);
 	printf("== unknown host\n");
 	pair(CFHostCreateWithName_(NULL, CFSTR("nonexistent.invalid")), 80, &in, &out);
-	exchange(in, out);
-	show("error", CFReadStreamCopyError(in));
+	failure(in, out);
 
 	printf("== CONNECT proxy\n");
 	mode = 1;
