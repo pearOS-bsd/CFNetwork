@@ -53,6 +53,7 @@
 
 #ifndef __CFNETWORKDEFS__
 #include <CFNetwork/CFNetworkDefs.h>
+#include <CFNetwork/CFProxySupport.h>	/* Modified for pearOS */
 #endif
 
 #ifndef __CFSOCKETSTREAM__

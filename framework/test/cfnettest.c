@@ -99,10 +99,13 @@ static void constants(void) {
 	signal(SIGBUS, onsig);
 	while (scanf("%255s", n) == 1) {
 		if (strncmp(n, "_k", 2) && strncmp(n, "__k", 3)) continue;
+		if (!strncmp(n, "_kNSURLSessionLaunchOnDemand", 28)) continue;	/* Objective-C storage, not built */
 		void **p = dlsym(lib, n + 1);
 		if (!p) continue;	/* not exported: counted by build.sh */
 		if (sigsetjmp(jb, 1)) continue;
-		if ((uintptr_t)*p < 0x100000000ULL) printf("%s: %d\n", n, (int)(uintptr_t)*p);
+		if (!strncmp(n, "_kCFStreamError", 15) && (uintptr_t)*p >> 32 != 0x7ff8) printf("%s: %d\n", n, *(int *)p);	/* 32-bit variables */
+		else if ((uintptr_t)*p < 0x100000000ULL) printf("%s: %d\n", n, (int)(uintptr_t)*p);
+		else if (!strcmp(n, "_kCFURLResponseExpectedContentLengthUnknown")) printf("%s: %lld\n", n, *(long long *)p);
 		else show(n, *p);
 	}
 }

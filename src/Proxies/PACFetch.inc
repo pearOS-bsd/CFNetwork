@@ -26,6 +26,17 @@ static CFHTTPMessageRef _PACCopyResponse(CFReadStreamRef stream) {
 	return msg;
 }
 
+/* a blocking write on a stream whose connection fails never returns: wait for the open on the run loop first */
+static Boolean _PACWaitOpen(CFWriteStreamRef out) {
+	CFStreamStatus status;
+	CFAbsoluteTime end = CFAbsoluteTimeGetCurrent() + 60;
+	CFWriteStreamScheduleWithRunLoop(out, CFRunLoopGetCurrent(), CFSTR("_PACFetchMode"));
+	while ((status = CFWriteStreamGetStatus(out)) == kCFStreamStatusOpening && CFAbsoluteTimeGetCurrent() < end)
+		CFRunLoopRunInMode(CFSTR("_PACFetchMode"), 0.05, TRUE);
+	CFWriteStreamUnscheduleFromRunLoop(out, CFRunLoopGetCurrent(), CFSTR("_PACFetchMode"));
+	return status != kCFStreamStatusOpening && status != kCFStreamStatusError;
+}
+
 static CFHTTPMessageRef _PACGet(CFAllocatorRef alloc, CFURLRef url) {
 	CFStringRef scheme = CFURLCopyScheme(url), host = CFURLCopyHostName(url);
 	Boolean tls = scheme && CFStringCompare(scheme, CFSTR("https"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
@@ -44,7 +55,7 @@ static CFHTTPMessageRef _PACGet(CFAllocatorRef alloc, CFURLRef url) {
 	CFStringRef hostHeader = port > 0 ? CFStringCreateWithFormat(alloc, NULL, CFSTR("%@:%d"), host, (int)port) : CFRetain(host);
 	CFHTTPMessageSetHeaderFieldValue(request, CFSTR("Host"), hostHeader);
 	CFDataRef bytes = CFHTTPMessageCopySerializedMessage(request);
-	if (in && out && bytes && CFReadStreamOpen(in) && CFWriteStreamOpen(out)) {
+	if (in && out && bytes && CFReadStreamOpen(in) && CFWriteStreamOpen(out) && _PACWaitOpen(out)) {
 		CFIndex sent = 0, total = CFDataGetLength(bytes), n = 0;
 		while (sent < total && (n = CFWriteStreamWrite(out, CFDataGetBytePtr(bytes) + sent, total - sent)) > 0)
 			sent += n;

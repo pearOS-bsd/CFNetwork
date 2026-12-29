@@ -46,6 +46,8 @@
 #if defined(__MACH__)
 /* Modified for pearOS: JavaScriptCore instead of JavaScriptGlue */
 #include "pear_jsc.h"
+#include <dlfcn.h>
+#include <CFNetwork/CFProxySupport.h>
 #include <dispatch/dispatch.h>
 #include <SystemConfiguration/SystemConfiguration.h>
 
@@ -893,8 +895,17 @@ _loadJSSupportFile(void) {
 
     if (_JSRuntimeFunctionsLocation == NULL) {
 #if !defined(__WIN32__)
-        CFBundleRef cfNetworkBundle = CFBundleGetBundleWithIdentifier(_kProxySupportCFNetworkBundleID);
-        _JSRuntimeFunctionsLocation = CFBundleCopyResourceURL(cfNetworkBundle, _kProxySupportPacSupportFileName, _kProxySupportJSExtension, NULL);
+        /* Modified for pearOS: the file beside this library (another CFNetwork with the same identifier may be loaded) */
+        Dl_info self;
+        char resource[1100], *end;
+        if (dladdr((void *)_loadJSSupportFile, &self) && strlen(self.dli_fname) < 1024) {
+            strcpy(resource, self.dli_fname);
+            if ((end = strrchr(resource, '/'))) {
+                strcpy(end, "/Resources/PACSupport.js");
+                _JSRuntimeFunctionsLocation = CFURLCreateFromFileSystemRepresentation(NULL, (UInt8 *)resource, strlen(resource), FALSE);
+            }
+        }
+        if (!_JSRuntimeFunctionsLocation) return NULL;
 #else
         static UInt8 path[MAX_PATH+1];
         const char *resourcePath = _CFDLLPath();
@@ -2049,3 +2060,6 @@ CFMutableArrayRef _CFNetworkCopyProxyFromProxyStream(CFReadStreamRef proxyStream
         return NULL;
     }
 }
+
+/* Modified for pearOS: the public proxy functions */
+#include "ProxyAPI.inc"
