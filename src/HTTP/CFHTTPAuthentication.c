@@ -2842,6 +2842,12 @@ Boolean CFHTTPMessageAddAuthentication(CFHTTPMessageRef request, CFHTTPMessageRe
 		}
     }
 
+    /* Modified for pearOS: macOS 26.7.2 marks the message complete when the proxy header is added */
+    if (result && forProxy) {
+        extern void _CFHTTPMessageMarkComplete(CFHTTPMessageRef msg);
+        _CFHTTPMessageMarkComplete(request);
+    }
+
     // This API is incapable of doing any multi-leg schemes, like NTLM.  The auth object would need to
     // persist across the multiple legs.
     if (auth) {

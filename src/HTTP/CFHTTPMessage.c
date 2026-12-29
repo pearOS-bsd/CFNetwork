@@ -273,6 +273,8 @@ extern void _CFHTTPMessageCleanup(void) {
 }
 #endif
 
+static CFMutableDictionaryRef _createHeaderDictionary(CFAllocatorRef allocator);
+
 // Caller's repsonsibility to properly initialize _flags
 static CFHTTPMessageRef _CFHTTPMessageCreate(CFAllocatorRef allocator) {
     struct __CFHTTPMessage *newMsg;
@@ -282,7 +284,7 @@ static CFHTTPMessageRef _CFHTTPMessageCreate(CFAllocatorRef allocator) {
         newMsg->_firstLine = NULL;
         newMsg->_method = NULL;
         newMsg->_url = NULL;
-        newMsg->_headers = CFDictionaryCreateMutable(allocator, 17, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        newMsg->_headers = _createHeaderDictionary(allocator);
         newMsg->_headerOrder = CFArrayCreateMutable(allocator, 17, &kCFTypeArrayCallBacks);
         newMsg->_lastKey = NULL;
         newMsg->_data = NULL;
@@ -384,6 +386,17 @@ static CFStringRef createRequestLine(CFAllocatorRef alloc, CFStringRef method, C
     return line;
 }
 
+/* Modified for pearOS: the methods macOS writes in capitals */
+static CFStringRef _createMethod(CFAllocatorRef allocator, CFStringRef method) {
+    static const char *const known[] = { "GET", "PUT", "POST", "DELETE", "HEAD", "CONNECT", "PATCH" };
+    char name[16];
+    if (CFStringGetCString(method, name, sizeof(name), kCFStringEncodingASCII))
+        for (unsigned i = 0; i < sizeof(known) / sizeof(*known); i++)
+            if (!strcasecmp(name, known[i]))
+                return CFStringCreateWithCString(allocator, known[i], kCFStringEncodingASCII);
+    return CFStringCreateCopy(allocator, method);
+}
+
 CFHTTPMessageRef CFHTTPMessageCreateRequest(CFAllocatorRef allocator, CFStringRef requestMethod, CFURLRef url, CFStringRef httpVersion) {
     CFHTTPMessageRef newReq;
     if (!requestMethod || !url) {
@@ -393,7 +406,10 @@ CFHTTPMessageRef CFHTTPMessageCreateRequest(CFAllocatorRef allocator, CFStringRe
     newReq = _CFHTTPMessageCreate(allocator);
     if (newReq) {
         newReq->_firstLine = createRequestLine(allocator, requestMethod, url, httpVersion, FALSE);
-        newReq->_method = CFStringCreateCopy(allocator, requestMethod);
+        newReq->_method = _createMethod(allocator, requestMethod);
+        requestMethod = newReq->_method;
+        CFRelease(newReq->_firstLine);
+        newReq->_firstLine = createRequestLine(allocator, requestMethod, url, httpVersion, FALSE);
 		if (CFStringCompare(requestMethod, _kCFHTTPMessageGETMethod, kCFCompareCaseInsensitive) == kCFCompareEqualTo)
 			newReq->_flags |= IS_GET_METHOD;
         CFRetain(url);
@@ -565,6 +581,9 @@ CFDataRef CFHTTPMessageCopyBody(CFHTTPMessageRef msg) {
     }
 }
 
+/* Modified for pearOS */
+void _CFHTTPMessageMarkComplete(CFHTTPMessageRef msg) { msg->_flags |= HEADERS_COMPLETE; }
+
 void CFHTTPMessageSetBody(CFHTTPMessageRef msg, CFDataRef data) {
     msg->_flags &= (~MUTABLE_DATA);
     if (data)  {
@@ -574,69 +593,48 @@ void CFHTTPMessageSetBody(CFHTTPMessageRef msg, CFDataRef data) {
         CFRelease(msg->_data);
     }
     msg->_data = data;
+    msg->_flags |= HEADERS_COMPLETE;	/* Modified for pearOS: as macOS */
 }
 
+/*
+ * Modified for pearOS, as macOS 26.7.2 does (measured): a header of this list is written so, any other keeps the name it was given; names compare
+ * without case and the last spelling wins.
+ */
 CFStringRef _CFCapitalizeHeader(CFStringRef headerString) {
-    CFIndex i, len = CFStringGetLength(headerString);
-    CFAllocatorRef alloc = CFGetAllocator(headerString);
-    UInt8 *charPtr = NULL;
-    UniChar *uniCharPtr = NULL;
-    Boolean useUniCharPtr = FALSE;
-    Boolean shouldCapitalize = TRUE;
-    Boolean somethingChanged = FALSE;
-    
-    for (i = 0; i < len; i ++) {
-        UniChar ch = CFStringGetCharacterAtIndex(headerString, i);
-        Boolean replace = FALSE;
-        if (shouldCapitalize && ch >= 'a' && ch <= 'z') {
-            ch = ch + 'A' - 'a';
-            replace = TRUE;
-        } else if (!shouldCapitalize && ch >= 'A' && ch <= 'Z') {
-            ch = ch + 'a' - 'A';
-            replace = TRUE;
-        }
-        if (replace) {
-            if (!somethingChanged) {
-                
-				CFIndex converted = 0;
-				
-				somethingChanged = TRUE;
-				
-				charPtr = _CFStringGetOrCreateCString(alloc, headerString, NULL, &converted, kCFStringEncodingISOLatin1);
-				
-                if (converted == len) {
-                    // Can be encoded in ISOLatin1
-                    useUniCharPtr = FALSE;
-                } else {
-                    useUniCharPtr = TRUE;
-					
-					CFAllocatorDeallocate(alloc, charPtr);
-					
-					uniCharPtr = (UniChar*)_CFStringGetOrCreateCString(alloc, headerString, NULL, &converted, kCFStringEncodingUnicode);
-                }
-            }
-            if (useUniCharPtr) {
-                uniCharPtr[i] = ch;
-            } else {
-                charPtr[i] = ch;
-            }
-        }
-        if (ch == '-') {
-            shouldCapitalize = TRUE;
-        } else {
-            shouldCapitalize = FALSE;
-        }
+    static const char *const known[] = {
+        "Accept", "Accept-Encoding", "Accept-Language", "Accept-Ranges", "Age", "Authorization", "Cache-Control", "Connection",
+        "Content-Disposition", "Content-Encoding", "Content-Language", "Content-Length", "Content-Location", "Content-Type", "Cookie", "Date",
+        "Etag", "Expect", "Expires", "Host", "If-Modified-Since", "If-None-Match", "If-Range", "Keep-Alive", "Last-Modified", "Link",
+        "Location", "Origin", "Pragma", "Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection", "Range", "Referer", "Server",
+        "Set-Cookie", "Set-Cookie2", "Transfer-Encoding", "Upgrade", "User-Agent", "Vary", "Via", "Www-Authenticate",
+        "Strict-Transport-Security", "Access-Control-Allow-Origin", "Alt-Svc", "Status"
+    };
+    char name[64];
+    if (CFStringGetCString(headerString, name, sizeof(name), kCFStringEncodingASCII)) {
+        for (unsigned i = 0; i < sizeof(known) / sizeof(*known); i++)
+            if (!strcasecmp(name, known[i]))
+                return CFStringCreateWithCString(CFGetAllocator(headerString), known[i], kCFStringEncodingASCII);
     }
-    if (somethingChanged) {
-        if (useUniCharPtr) {
-            return CFStringCreateWithCharactersNoCopy(alloc, uniCharPtr, len, alloc);
-        } else {
-            return CFStringCreateWithCStringNoCopy(alloc, (const char*)charPtr, kCFStringEncodingISOLatin1, alloc);
-        }
-    } else {
-        CFRetain(headerString);
-        return headerString;
+    return CFStringCreateCopy(CFGetAllocator(headerString), headerString);
+}
+
+static Boolean _headerEqual(const void *a, const void *b) {
+    return CFStringCompare(a, b, kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+}
+static CFHashCode _headerHash(const void *value) {
+    CFIndex i, n = CFStringGetLength(value);
+    CFHashCode h = n;
+    for (i = 0; i < n; i++) {
+        UniChar c = CFStringGetCharacterAtIndex(value, i);
+        h = h * 31 + ((c >= 'A' && c <= 'Z') ? c + 32 : c);
     }
+    return h;
+}
+static CFMutableDictionaryRef _createHeaderDictionary(CFAllocatorRef allocator) {
+    CFDictionaryKeyCallBacks keys = kCFTypeDictionaryKeyCallBacks;
+    keys.equal = _headerEqual;
+    keys.hash = _headerHash;
+    return CFDictionaryCreateMutable(allocator, 0, &keys, &kCFTypeDictionaryValueCallBacks);
 }
 
 CFStringRef CFHTTPMessageCopyHeaderFieldValue(CFHTTPMessageRef msg, CFStringRef header) {
@@ -655,10 +653,11 @@ CFDictionaryRef CFHTTPMessageCopyAllHeaderFields(CFHTTPMessageRef msg) {
 extern void _CFHTTPMessageSetHeader(CFHTTPMessageRef msg, CFStringRef header, CFStringRef value, CFIndex position) {
 
     if (!value) {
+        CFIndex i = CFArrayGetCount(msg->_headerOrder);
+        while (i-- > 0)
+            if (_headerEqual(CFArrayGetValueAtIndex(msg->_headerOrder, i), header))
+                CFArrayRemoveValueAtIndex(msg->_headerOrder, i);
         CFDictionaryRemoveValue(msg->_headers, header);
-        CFArrayRemoveValueAtIndex(msg->_headerOrder,
-                                  CFArrayGetFirstIndexOfValue(msg->_headerOrder, CFRangeMake(0, CFArrayGetCount(msg->_headerOrder)),
-                                  header));
     }
     else {
         if (!CFDictionaryContainsKey(msg->_headers, header)) {
@@ -677,6 +676,16 @@ extern void _CFHTTPMessageSetHeader(CFHTTPMessageRef msg, CFStringRef header, CF
                 
             
             CFArrayReplaceValues(msg->_headerOrder, rg, (const void**)(&header), 1);
+        }
+        
+        else {
+            CFIndex i, count = CFArrayGetCount(msg->_headerOrder);
+            for (i = 0; i < count; i++)
+                if (_headerEqual(CFArrayGetValueAtIndex(msg->_headerOrder, i), header)) {
+                    CFArraySetValueAtIndex(msg->_headerOrder, i, header);
+                    break;
+                }
+            CFDictionaryRemoveValue(msg->_headers, header);
         }
         
         CFDictionarySetValue(msg->_headers, header, value);
@@ -723,8 +732,10 @@ extern CFDataRef _CFHTTPMessageCopySerializedHeaders(CFHTTPMessageRef msg, Boole
 
 extern CFDataRef _CFHTTPMessageCopySerializedMessage(CFHTTPMessageRef msg, Boolean forProxy);
 extern CFDataRef _CFHTTPMessageCopySerializedMessage(CFHTTPMessageRef msg, Boolean forProxy) {
-    CFDataRef result = _CFHTTPMessageCopySerializedHeaders(msg, forProxy);
-    if (msg->_data) {
+    CFDataRef result;
+    if (!msg->_firstLine) return NULL;	/* Modified for pearOS: no first line, nothing to serialize (as macOS does) */
+    result = _CFHTTPMessageCopySerializedHeaders(msg, forProxy);
+    if (msg->_data && CFStringGetLength(msg->_firstLine)) {
         CFMutableDataRef hdrData = CFDataCreateMutableCopy(CFGetAllocator(msg), CFDataGetLength(msg->_data) + CFDataGetLength(result), result);
         CFRelease(result);
         CFDataAppendBytes(hdrData, CFDataGetBytePtr(msg->_data), CFDataGetLength(msg->_data));
@@ -783,8 +794,7 @@ CFStringRef CFHTTPMessageCopyRequestMethod(CFHTTPMessageRef request) {
 CFURLRef CFHTTPMessageCopyRequestURL(CFHTTPMessageRef request) {
 //    __CFGenericValidateType(request, CFHTTPMessageGetTypeID());
 //    CFAssert2(((request->_flags & IS_RESPONSE) == 0), __kCFLogAssertion, "%s(): message 0x%x is an HTTP response, not a request", __PRETTY_FUNCTION__, request);
-    CFRetain(request->_url);
-    return request->_url;
+    return request->_url ? CFRetain(request->_url) : NULL;	/* Modified for pearOS: CFRetain(NULL) traps today */
 }
 
 /**********************/
@@ -963,7 +973,7 @@ static const UInt8 *_extractRequestFirstLine(CFHTTPMessageRef request, const UIn
     } else {
         if (*versionEnd == '\n') {
             delim = DELIM_LF;
-        } else if (versionEnd < end) {
+        } else if (versionEnd + 1 < end) {	/* Modified for pearOS: the byte after the CR must be there */
             if (versionEnd[1] == '\n') {
                 delim = DELIM_CRLF;
             } else {
@@ -1027,8 +1037,14 @@ static Boolean _parseHeadersFromData(CFHTTPMessageRef message) {
         if (newStart == start)
             return TRUE;
             
-        if (!newStart)
-            return FALSE;
+        if (!newStart) {
+            /* Modified for pearOS: macOS 26.7.2 takes a request it cannot read as complete, with nothing in it */
+            message->_flags |= HEADERS_COMPLETE;
+            CFRelease(message->_data);
+            message->_data = NULL;
+            message->_flags &= ~MUTABLE_DATA;
+            return TRUE;
+        }
             
         start = newStart;
     }
@@ -1163,6 +1179,12 @@ static Boolean _parseHeadersFromData(CFHTTPMessageRef message) {
             CFRelease(message->_data);
             message->_data = CFDataCreate(alloc, start, end - start);
         }
+        /* Modified for pearOS: all of it was headers: no body */
+        if ((message->_flags & HEADERS_COMPLETE) && message->_data && !CFDataGetLength(message->_data)) {
+            CFRelease(message->_data);
+            message->_data = NULL;
+            message->_flags &= ~MUTABLE_DATA;
+        }
     }
 
     return result;
@@ -1214,7 +1236,7 @@ extern Boolean _CFHTTPMessageCanStandAlone(CFHTTPMessageRef message) {
     if (!(message->_flags & IS_RESPONSE)) return FALSE;
 	if (message->_flags & HEADERS_COMPLETE) return TRUE;
 	if (!message->_firstLine) return FALSE;
-	if (message->_data && !CFDataGetLength(message->_data)) {
+	if ((message->_flags & HEADERS_COMPLETE) && message->_data && !CFDataGetLength(message->_data)) {
 		message->_flags |= HEADERS_COMPLETE;
 		return TRUE;
 	}
