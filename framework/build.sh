@@ -3,6 +3,7 @@
 #   sh framework/build.sh [OUTDIR]
 # On a Mac: the SDK of the command line tools.  On FreeBSD: the header tree of dyld/tools/sdk (SDK_WORK, default /root/oss).
 # CF = the CoreFoundation repository (its private headers CFRuntime.h, CFStreamPriv.h, CFStreamAbstract.h).
+# FreeBSD also reads headers of the SystemConfiguration and Security repositories (SC, SECURITY).
 # Output: OUTDIR/CFNetwork.framework, OUTDIR/exports.txt (names of the Mac's CFNetwork that are defined here).
 set -e
 F_="$(cd "$(dirname "$0")" && pwd)"; R="$F_/.."; S="$R/src"
@@ -34,13 +35,12 @@ for f in "$F_"/src/*.c; do
 done
 [ $fail = 0 ]
 
-"${NM:-nm}" -g -j -U $OBJS 2>/dev/null | grep '^_' | LC_ALL=C sort -u > "$O/defined.txt" || "${NM}" --defined-only --extern-only --format=just-symbols $OBJS | grep '^_' | LC_ALL=C sort -u > "$O/defined.txt"
+if [ "$(uname)" = Darwin ]; then nm -g -j -U $OBJS; else "$NM" --defined-only --extern-only --format=just-symbols $OBJS; fi | grep '^_' | LC_ALL=C sort -u > "$O/defined.txt"
 LC_ALL=C comm -12 "$F_/mac-exports-26.7.2.txt" "$O/defined.txt" > "$O/exports.txt"
 echo "exports of the Mac: $(wc -l < "$F_/mac-exports-26.7.2.txt" | tr -d ' '), defined here: $(wc -l < "$O/exports.txt" | tr -d ' ')"
 
 V="$O/CFNetwork.framework/Versions/A"; mkdir -p "$V/Resources/en.lproj"
 NAME=/System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork
-LINK="-dylib -install_name $NAME -compatibility_version 1 -current_version 129.20 -exported_symbols_list $O/exports.txt -o $V/CFNetwork"
 if [ "$(uname)" = Darwin ]; then
 	$CC -dynamiclib -install_name $NAME -compatibility_version 1 -current_version 129.20 -Wl,-exported_symbols_list,"$O/exports.txt" -o "$V/CFNetwork" $OBJS \
 		-framework CoreFoundation -framework SystemConfiguration -framework Security -lresolv

@@ -35,7 +35,7 @@
 #include <CFNetwork/CFHTTPStream.h>
 
 #if defined(__MACH__)
-#include <Security/cssm.h>
+/* Modified for pearOS: Security/cssm.h is not needed */
 #include <mach-o/dyld.h>
 
 #include "pear_auth.h"	/* Modified for pearOS */
