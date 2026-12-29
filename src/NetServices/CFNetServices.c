@@ -37,7 +37,7 @@
 #include "CFNetworkInternal.h"			/* for __CFSpinLock and __CFSpinUnlock */
 #include "CFNetworkSchedule.h"
 
-#include "DeprecatedDNSServiceDiscovery.h"
+/* Modified for pearOS: the pre-dns_sd Mach API (DNSServiceDiscovery) is gone; Register and Resolve go through dns_sd, as on macOS today */
 #include <SystemConfiguration/SystemConfiguration.h>
 
 #include <dns_sd.h>
@@ -122,7 +122,7 @@ typedef struct {
 	UInt32								_interface;
 	
 	union {
-		dns_service_discovery_ref		_old_service;
+
 		DNSServiceRef					_new_service;
 	};
 	
@@ -148,7 +148,6 @@ typedef struct {
 */
 extern CFNetServiceRef _CFNetServiceCreateCommon(CFAllocatorRef alloc, CFStringRef domain, CFStringRef type, CFStringRef name, UInt32 port);
 	
-extern dns_service_discovery_ref _CFNetServiceGetDNSServiceDiscovery(CFNetServiceRef theService);
 
 /*
 ** Exported for CFNetServiceMonitor so that it can keep the service up-to-date
@@ -177,10 +176,6 @@ static void _ServiceCancelDNSService_NoLock(__CFNetService* service, DNSServiceR
 static void _ServiceCreateQuery_NoLock(__CFNetService* service, ns_type rrtype, const char* name,
 									   const char* regtype, const char* domain, Boolean schedule);
 static Boolean _ServiceBlockUntilComplete(__CFNetService* service);
-static void _MachPortCallBack(CFMachPortRef port, void *msg, CFIndex size, void *info);
-static void _LegacyRegistrationReply(int error, void* context);
-static void _LegacyResolverReply(struct sockaddr* interface, struct sockaddr* address, const char* txtRecord,
-								 DNSServiceDiscoveryReplyFlags flags, void* context);
 static void _RegisterReply(DNSServiceRef sdRef, DNSServiceFlags flags, DNSServiceErrorType errorCode,
 						   const char* name, const char* regtype, const char* domain, void* context);
 static void _ResolveReply(DNSServiceRef sdRef, DNSServiceFlags flags, uint32_t interfaceIndex,
@@ -276,12 +271,6 @@ _ServiceDestroy(__CFNetService* service) {
 	/* Different way to clean up based upon whether it's legacy or not. */
 	if (__CFBitIsSet(service->_flags, kFlagBitLegacyService)) {
 		
-		/* Need to clean up the service discovery stuff if there is */
-		if (service->_old_service) {
-			
-			/* Release the underlying service discovery reference */
-			DNSServiceDiscoveryDeallocate_Deprecated(service->_old_service);
-		}
 	}
 	else {
 		
@@ -656,7 +645,7 @@ _ServiceCreateQuery_NoLock(__CFNetService* service, ns_type rrtype, const char* 
 												  name,
 												  regtype,
 												  domain,
-												  _ResolveReply,
+												  (DNSServiceResolveReply)_ResolveReply,
 												  service);
 	}
 	
@@ -1655,209 +1644,13 @@ _InvalidateSources(CFMutableArrayRef sources) {
 #endif
 
 
-/* static */ void
-_MachPortCallBack(CFMachPortRef port, void *msg, CFIndex size, void *info) {
-
-	/* Call Service Discovery to do the dispatch. */
-	DNSServiceDiscovery_handleReply(msg);
-}
 
 
-/* static */ void
-_LegacyRegistrationReply(int errorCode, void* context) {
-
-	__CFNetService* service = (__CFNetService*)context;
-	CFNetServiceClientCallBack cb = NULL;
-	CFStreamError error;
-	void* info = NULL;
-	
-	/*
-	** Retain here to guarantee safety really after the source release,
-	** but definitely before the callback.
-	*/
-	CFRetain(service);
-	
-	/* Lock the service */
-	__CFSpinLock(&service->_lock);
-	
-	/* If the register canceled, don't need to do any of this. */
-	if (service->_old_service) {
-		
-		/* If there is an error, fold the registration. */
-		if (errorCode) {
-			
-			/* Save the error.  3869179 All errors under Jaguar and Panther were collisions. */
-			service->_error.error = kCFNetServicesErrorCollision;
-			service->_error.domain = kCFStreamErrorDomainNetServices;
-			
-			/* Remove the registration from run loops and modes */
-			_UnscheduleSources(service->_sources, service->_schedules);
-			
-			/* Go ahead and invalidate the sources */
-			_InvalidateSources(service->_sources);
-
-			/* Clean up the underlying service discovery stuff */
-			DNSServiceDiscoveryDeallocate_Deprecated(service->_old_service);
-			service->_old_service = NULL;
-			
-			/* Clear the flags */
-			__CFBitClear(service->_flags, kFlagBitLegacyService);
-			__CFBitClear(service->_flags, kFlagBitActiveResolve);
-			
-			/* Grab the callback */
-			cb = service->_callback;
-			
-			/* Save the error and client information for the callback */
-			memmove(&error, &(service->_error), sizeof(error));
-			info = service->_client.info;
-		}
-	}
-	
-	/* Unlock the service so the callback can be made safely. */
-	__CFSpinUnlock(&service->_lock);
-	
-	/* If there is a callback, inform the client of the error. */
-	if (cb) {
-			
-		/* Inform the client. */
-		cb((CFNetServiceRef)service, &error, info);
-	}
-	
-	/* Go ahead and release now that the callback is done. */
-	CFRelease(service);
-}
 
 
-/* static */ void
-_LegacyResolverReply(struct sockaddr* interface, struct sockaddr* address, const char* txtRecord,
-					 DNSServiceDiscoveryReplyFlags flags, void* context)
-{
-	__CFNetService* service = (__CFNetService*)context;
-	CFNetServiceClientCallBack cb = NULL;
-	CFStreamError error;
-	void* info = NULL;
-	
-	/*
-	** Retain here to guarantee safety really after the source release,
-	** but definitely before the callback.
-	*/
-	CFRetain(service);
-	
-	/* Lock the service */
-	__CFSpinLock(&service->_lock);
-	
-	/* If the register canceled, don't need to do any of this. */
-	if (service->_old_service) {
-		
-		CFAllocatorRef alloc = CFGetAllocator((CFNetServiceRef)service);
-		
-		/* Get the list of addresses to add this one */
-		CFMutableArrayRef list = (CFMutableArrayRef)CFDictionaryGetValue(service->_info, (const void*)_kCFNetServiceAddress);
-		
-		/* If there is not a list, need to create one */
-		if (!list) {
-			
-			/* Create the list */
-			list = CFArrayCreateMutable(alloc, 0, &kCFTypeArrayCallBacks);
-			
-			/* If the list was created, add it back to the list of info */
-			if (list) {
-				CFDictionaryAddValue(service->_info, (const void*)_kCFNetServiceAddress, list);
-				CFRelease(list);
-			}
-		}
-		
-		/* If there is a list, need to add the address */
-		if (list) {
 
-			int i;
-			
-			/* Search for this address in the list. */
-			for (i = CFArrayGetCount(list) - 1; i >= 0; i--) {
-				
-				struct sockaddr* saved = (struct sockaddr*)CFDataGetBytePtr((CFDataRef)CFArrayGetValueAtIndex(list, i));
-				
-				/*
-				** The length on an AF_INET address structure is 16 but only the first 8 bytes
-				** are used.  The rest are supposed to be zero, but mDNSResponder does not
-				** zero them.
-				*/
-				int compare = (saved->sa_family == AF_INET) ? 8 : saved->sa_len;
 
-				/* Break if found */
-				if (!memcmp(saved, address, compare))
-					break;
-			}
-	
-			/* If it wasn't found, need to add it. */
-			if (i < 0) {
-				
-				/* Wrap the sockaddr */
-				CFDataRef data = CFDataCreate(alloc, (const UInt8*)address, address->sa_len);
-				
-				/* Add the address to the list if wrapped. */
-				if (data) {
-					CFArrayAppendValue(list, data);
-					CFRelease(data);
-				}
-			}
-		}
-		
-		/* Remove the old TXT data. */
-		CFDictionaryRemoveValue(service->_info, (const void*)_kCFNetServiceTXT);
-		
-		/* If there was a TXT record, need to wrap it as a string. */
-		if (txtRecord) {
-			
-			/* Create the string */
-			CFStringRef t = CFStringCreateWithCString(alloc, txtRecord, kCFStringEncodingUTF8);
-			
-			/* If it worked, add it back into the info */
-			if (t) {
-				CFDictionaryAddValue(service->_info, (const void*)_kCFNetServiceTXT, t);
-				CFRelease(t);
-			}
-		}
-		
-		/* Grab the callback */
-		cb = service->_callback;
-		
-		/* If not an asynchronous resolve, need to finish up now */
-		if (!cb) {
-			
-			/* Remove the resolve from run loops and modes */
-			_UnscheduleSources(service->_sources, service->_schedules);
-			
-			/* Go ahead and invalidate the sources */
-			_InvalidateSources(service->_sources);
-			
-			/* Clean up the underlying service discovery stuff */
-			DNSServiceDiscoveryDeallocate_Deprecated(service->_old_service);
-			service->_old_service = NULL;
-			
-			/* Clear the flags */
-			__CFBitClear(service->_flags, kFlagBitLegacyService);
-			__CFBitClear(service->_flags, kFlagBitActiveRegister);
-		}
-		
-		/* Save the error and client information for the callback */
-		memmove(&error, &(service->_error), sizeof(error));
-		info = service->_client.info;
-	}
-	
-	/* Unlock the service so the callback can be made safely. */
-	__CFSpinUnlock(&service->_lock);
-	
-	/* If there is a callback, inform the client of the error. */
-	if (cb) {
-			
-		/* Inform the client. */
-		cb((CFNetServiceRef)service, &error, info);
-	}
-	
-	/* Go ahead and release now that the callback is done. */
-	CFRelease(service);
-}
+
 
 
 #if 0
@@ -2466,13 +2259,6 @@ CFNetServiceCancel(CFNetServiceRef theService) {
 		
 		if (__CFBitIsSet(service->_flags, kFlagBitLegacyService)) {
 			
-			/* Need to clean up the service discovery stuff if there is */
-			if (service->_old_service) {
-				
-				/* Release the underlying service discovery reference */
-				DNSServiceDiscoveryDeallocate_Deprecated(service->_old_service);
-				service->_old_service = NULL;
-			}
 		}
 		else {
 			
@@ -2586,13 +2372,6 @@ CFNetServiceSetClient(CFNetServiceRef theService, CFNetServiceClientCallBack cli
 			
 			if (__CFBitIsSet(service->_flags, kFlagBitLegacyService)) {
 				
-				/* Need to clean up the service discovery stuff if there is */
-				if (service->_old_service) {
-					
-					/* Release the underlying service discovery reference */
-					DNSServiceDiscoveryDeallocate_Deprecated(service->_old_service);
-					service->_old_service = NULL;
-				}
 			}
 			
 			else {
@@ -2974,20 +2753,7 @@ _CFNetServiceSetInfoNoPublish(CFNetServiceRef theService, UInt32 property, CFTyp
 #endif
 
 
-/* extern */ dns_service_discovery_ref
-_CFNetServiceGetDNSServiceDiscovery(CFNetServiceRef theService) {
-	
-	dns_service_discovery_ref result = NULL;
-	__CFNetService* s = (__CFNetService*)theService;
-	
-	__CFSpinLock(&(s->_lock));
-	
-	result = s->_old_service;
-	
-	__CFSpinUnlock(&(s->_lock));
-	
-	return result;
-}
+
 
 
 /* extern */ CFStringRef
@@ -3010,376 +2776,25 @@ CFNetServiceGetProtocolSpecificInformation(CFNetServiceRef theService) {
 
 /* extern */ void
 CFNetServiceSetProtocolSpecificInformation(CFNetServiceRef theService, CFStringRef theInfo) {
-	
+
 	__CFNetService* service = (__CFNetService*)theService;
-	
+
+	/* Modified for pearOS: no legacy registration to update */
 	__CFSpinLock(&(service->_lock));
-	
-	/* If not registered on the network, simply save the value */
-	if (!service->_old_service)
-		CFDictionarySetValue(service->_info, (const void*)_kCFNetServiceTXT, theInfo);
-	
-	else {
-		char str[1024];
-		CFIndex bytesUsed = 0;
-		
-		/* NOTE that the behavior here is legacy and should not change. */
-		if (theInfo) {
-			CFStringGetBytes(theInfo,
-							 CFRangeMake(0, CFStringGetLength(theInfo)),
-							 kCFStringEncodingUTF8,
-							 0,
-							 FALSE,
-							 (UInt8*)str,
-							 sizeof(str) - 1,
-							 &bytesUsed);
-		}
-		str[bytesUsed] = '\0';
-		
-		/* Send it to the wire */
-		DNSServiceRegistrationUpdateRecord_Deprecated(service->_old_service, 0, bytesUsed + 1, str, 0);
-	}
-	
+	CFDictionarySetValue(service->_info, (const void*)_kCFNetServiceTXT, theInfo);
 	__CFSpinUnlock(&(service->_lock));
 }
 
 
 /* extern */ Boolean
 CFNetServiceRegister(CFNetServiceRef theService, CFStreamError* error) {
-	
-	__CFNetService* service = (__CFNetService*)theService;
-	
-	CFStreamError extra;
-	Boolean result = FALSE;
-	
-	if (!error)
-		error = &extra;
-	
-	memset(error, 0, sizeof(error[0]));
-	
-	/*
-	** Retain so it doesn't go away underneath in the case of a callout.  This is really
-	** no worry for async, but makes the memmove for the error more difficult to place
-	** for synchronous without it being here.
-	*/
-	CFRetain(theService);
-	
-	/* Lock down the service to start */
-	__CFSpinLock(&(service->_lock));
-	
-	do {
-		
-		int i;
-		char properties[4][1024];
-		CFMachPortRef prt = NULL;
-		CFAllocatorRef alloc = CFGetAllocator(theService);
-		CFMachPortContext ctxt = {0, service, CFRetain, CFRelease, NULL};
-		UInt32 keys[] = {_kCFNetServiceName, _kCFNetServiceType, _kCFNetServiceDomain, _kCFNetServiceTXT};
-		
-		/* Check to see if there is an ongoing process already */
-		if (CFArrayGetCount(service->_sources)) {
-		
-			/* If there's already mdns activity, don't allow another. */
-			if (!__CFBitIsSet(service->_flags, kFlagBitCancel)) {
-				service->_error.error = kCFNetServicesErrorInProgress;
-				service->_error.domain = kCFStreamErrorDomainNetServices;
-			}
-			
-			/* It's just the cancel that hasn't fired yet, so cancel it. */
-			else {
-				
-				/* Remove the cancel from run loops and modes */
-				_UnscheduleSources(service->_sources, service->_schedules);
-				
-				/* Invalidate the run loop source */
-				_InvalidateSources(service->_sources);
-			}
-		}
-		
-		/* Get the raw data for the properties to send down to mdns */
-		for (i = 0; i < (sizeof(keys) / sizeof(keys[0])); i++) {
-			
-			CFStringRef value = (CFStringRef)CFDictionaryGetValue(service->_info, (const void*)(keys[i]));
-			if (!value)
-				properties[i][0] = '\0';
-			else {
-				CFIndex used;
-				CFStringGetBytes(value,
-								 CFRangeMake(0, CFStringGetLength(value)),
-								 kCFStringEncodingUTF8,
-								 0,
-								 FALSE,
-								 (UInt8*)properties[i],
-								 sizeof(properties[i]) - 1,
-								 &used);
-				properties[i][used] = '\0';
-			}
-		}
-		
-		/* Create the registration */
-		service->_old_service = DNSServiceRegistrationCreate_Deprecated(properties[0],
-																		 properties[1],
-																		 properties[2],
-																		 htons((service->_port & 0x0000FFFF)),
-																		 properties[3],
-																		 _LegacyRegistrationReply,
-																		 service);
-														 
-		if (!service->_old_service) {
-		
-			/* Set the error to errno if there is one. */
-			service->_error.error = errno;
-			if (service->_error.error)
-				service->_error.domain = kCFStreamErrorDomainPOSIX;
-				
-			/* Some unknown error occurred. */
-			else {
-				service->_error.error = kCFNetServicesErrorUnknown;
-				service->_error.domain = kCFStreamErrorDomainNetServices;
-			}
-			
-			break;
-		}
-		
-		/* Create a CFMachPort wrapper on the register */
-		prt = CFMachPortCreateWithPort(alloc,
-									   DNSServiceDiscoveryMachPort_Deprecated(service->_old_service),
-									   _MachPortCallBack,
-									   &ctxt,
-									   NULL);
-													 
-		/* Need to bail if it failed */
-		if (!prt) {
-			
-			/* Set error to whatever happened. */
-			service->_error.error = errno;
-			if (!service->_error.error)
-				service->_error.error = ENOMEM;
-				
-			service->_error.domain = kCFStreamErrorDomainPOSIX;
-		
-			/* Stop right away on failure */
-			DNSServiceDiscoveryDeallocate_Deprecated(service->_old_service);
-			
-			break;
-		}
-		
-		/* Add the mach port to the list of sources */
-		CFArrayAppendValue(service->_sources, prt);
-		CFRelease(prt);
-		
-		/* Start with no error. */
-		service->_error.error = 0;
-		service->_error.domain = 0;
-		
-		/* Set the flags indicating a legacy registration */
-		__CFBitSet(service->_flags, kFlagBitLegacyService);
-		__CFBitSet(service->_flags, kFlagBitActiveRegister);
-		
-		/* Async mode is complete at this point */
-		if (CFArrayGetCount(service->_schedules)) {
-			
-			/* Schedule the sources on the run loops and modes. */
-			_ScheduleSources(service->_sources, service->_schedules);
-			
-			/* It's now succeeded. */
-			result = TRUE;
-		}
-		
-		/* Go into synchronous mode. */
-		else {
-			
-			/* Unlock the service */
-			__CFSpinUnlock(&(service->_lock));
-			
-			/* Wait for synchronous return */
-			result = _ServiceBlockUntilComplete(service);
-			
-			/* Lock down the service */
-			__CFSpinLock(&(service->_lock));
-		}
-		
-	} while (0);
-	
-	/* Copy the error. */
-	memmove(error, &service->_error, sizeof(error[0]));
-	
-	/* Unlock the service */
-	__CFSpinUnlock(&(service->_lock));
-	
-	/* Release the earlier retain. */
-	CFRelease(theService);
-	
-	return result;
+	/* Modified for pearOS */
+	return CFNetServiceRegisterWithOptions(theService, 0, error);
 }
 
 
 /* extern */ Boolean
 CFNetServiceResolve(CFNetServiceRef theService, CFStreamError* error) {
-	
-	__CFNetService* service = (__CFNetService*)theService;
-	
-	CFStreamError extra;
-	Boolean result = FALSE;
-	
-	if (!error)
-		error = &extra;
-	
-	memset(error, 0, sizeof(error[0]));
-	
-	/*
-	** Retain so it doesn't go away underneath in the case of a callout.  This is really
-	** no worry for async, but makes the memmove for the error more difficult to place
-	** for synchronous without it being here.
-	*/
-	CFRetain(theService);
-	
-	/* Lock down the service to start */
-	__CFSpinLock(&(service->_lock));
-	
-	do {
-		
-		int i;
-		char properties[3][1024];
-		CFMachPortRef prt;
-		CFAllocatorRef alloc = CFGetAllocator(theService);
-		CFMachPortContext ctxt = {0, service, CFRetain, CFRelease, NULL};
-		UInt32 keys[] = {_kCFNetServiceName, _kCFNetServiceType, _kCFNetServiceDomain};
-		
-		/* Check to see if there is an ongoing process already */
-		if (CFArrayGetCount(service->_sources)) {
-		
-			/* If there's already mdns activity, don't allow another. */
-			if (!__CFBitIsSet(service->_flags, kFlagBitCancel)) {
-				service->_error.error = kCFNetServicesErrorInProgress;
-				service->_error.domain = kCFStreamErrorDomainNetServices;
-			}
-			
-			/* It's just the cancel that hasn't fired yet, so cancel it. */
-			else {
-				
-				/* Remove the cancel from run loops and modes */
-				_UnscheduleSources(service->_sources, service->_schedules);
-				
-				/* Invalidate the run loop source */
-				_InvalidateSources(service->_sources);
-			}
-		}
-		
-		/* Get the raw data for the properties to send down to mdns */
-		for (i = 0; i < (sizeof(keys) / sizeof(keys[0])); i++) {
-			
-			CFStringRef value = (CFStringRef)CFDictionaryGetValue(service->_info, (const void*)(keys[i]));
-			if (!value)
-				properties[i][0] = '\0';
-			else {
-				CFIndex used;
-				CFStringGetBytes(value,
-								 CFRangeMake(0, CFStringGetLength(value)),
-								 kCFStringEncodingUTF8,
-								 0,
-								 FALSE,
-								 (UInt8*)properties[i],
-								 sizeof(properties[i]) - 1,
-								 &used);
-				properties[i][used] = '\0';
-			}
-		}
-		
-		/* Create the resolve */
-		service->_old_service = DNSServiceResolverResolve_Deprecated(properties[0],
-																	 properties[1],
-																	 properties[2],
-																	 _LegacyResolverReply,
-																	 service);
-														 
-		if (!service->_old_service) {
-		
-			/* Set the error to errno if there is one. */
-			service->_error.error = errno;
-			if (service->_error.error)
-				service->_error.domain = kCFStreamErrorDomainPOSIX;
-				
-			/* Some unknown error occurred. */
-			else {
-				service->_error.error = kCFNetServicesErrorUnknown;
-				service->_error.domain = kCFStreamErrorDomainNetServices;
-			}
-			
-			break;
-		}
-		
-		/* Create a CFMachPort wrapper on the register */
-		prt = CFMachPortCreateWithPort(alloc,
-									   DNSServiceDiscoveryMachPort_Deprecated(service->_old_service),
-									   _MachPortCallBack,
-									   &ctxt,
-									   NULL);
-													 
-		/* Need to bail if it failed */
-		if (!prt) {
-			
-			/* Set error to whatever happened. */
-			service->_error.error = errno;
-			if (!service->_error.error)
-				service->_error.error = ENOMEM;
-				
-			service->_error.domain = kCFStreamErrorDomainPOSIX;
-		
-			/* Stop right away on failure */
-			DNSServiceDiscoveryDeallocate_Deprecated(service->_old_service);
-			
-			break;
-		}
-		
-		/* Remove any addresses so the resolve fills in new. */
-		CFDictionaryRemoveValue(service->_info, (const void*)_kCFNetServiceAddress);
-		
-		/* Add the mach port to the list of sources */
-		CFArrayAppendValue(service->_sources, prt);
-		CFRelease(prt);
-		
-		/* Start with no error. */
-		service->_error.error = 0;
-		service->_error.domain = 0;
-		
-		/* Set the flags indicating a legacy resolve */
-		__CFBitSet(service->_flags, kFlagBitLegacyService);
-		__CFBitSet(service->_flags, kFlagBitActiveResolve);
-		
-		/* Async mode is complete at this point */
-		if (CFArrayGetCount(service->_schedules)) {
-			
-			/* Schedule the sources on the run loops and modes. */
-			_ScheduleSources(service->_sources, service->_schedules);
-			
-			/* It's now succeeded. */
-			result = TRUE;
-		}
-		
-		/* Go into synchronous mode. */
-		else {
-			
-			/* Unlock the service */
-			__CFSpinUnlock(&(service->_lock));
-			
-			/* Wait for synchronous return */
-			result = _ServiceBlockUntilComplete(service);
-			
-			/* Lock down the service */
-			__CFSpinLock(&(service->_lock));
-		}
-		
-	} while (0);
-	
-	/* Copy the error. */
-	memmove(error, &service->_error, sizeof(error[0]));
-	
-	/* Unlock the service */
-	__CFSpinUnlock(&(service->_lock));
-	
-	/* Release the earlier retain. */
-	CFRelease(theService);
-	
-	return result;
+	/* Modified for pearOS */
+	return CFNetServiceResolveWithTimeout(theService, 0.0, error);
 }

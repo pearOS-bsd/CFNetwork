@@ -32,6 +32,7 @@
 #define __CFNETWORKINTERNAL__
 
 #include <CoreFoundation/CFRuntime.h>
+#include <CoreFoundation/CFStreamAbstract.h>	/* Modified for pearOS */
 #include <CFNetwork/CFNetwork.h>
 #include <dns_sd.h>
 #include "CFNetworkThreadSupport.h"		/* Include here since it used to live here and files rely on that. */

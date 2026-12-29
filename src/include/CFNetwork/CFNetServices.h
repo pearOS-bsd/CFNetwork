@@ -71,7 +71,7 @@
 extern "C" {
 #endif
 
-#pragma options align=mac68k
+/* Modified for pearOS: no mac68k alignment (64-bit) */
 
 #if PRAGMA_ENUM_ALWAYSINT
     #pragma enumsalwaysint on
@@ -1756,7 +1756,7 @@ CFNetServiceSetProtocolSpecificInformation(
     #pragma enumsalwaysint reset
 #endif
 
-#pragma options align=reset
+/* Modified for pearOS: no mac68k alignment (64-bit) */
 
 #ifdef __cplusplus
 }

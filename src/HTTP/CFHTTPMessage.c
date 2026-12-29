@@ -38,9 +38,8 @@
 #include <Security/cssm.h>
 #include <mach-o/dyld.h>
 
-#include "spnegoBlob.h"
+#include "pear_auth.h"	/* Modified for pearOS */
 //#include "spnegoDER.h"
-#include "spnegoKrb.h"
 #endif // __MACH__
 
 

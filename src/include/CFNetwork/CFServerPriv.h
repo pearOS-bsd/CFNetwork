@@ -67,7 +67,7 @@
 extern "C" {
 #endif
 
-#pragma options align=mac68k
+/* Modified for pearOS: no mac68k alignment (64-bit) */
 
 
 /*
@@ -283,7 +283,7 @@ _CFServerInvalidate(_CFServerRef server)                      AVAILABLE_MAC_OS_X
 
 
 
-#pragma options align=reset
+/* Modified for pearOS: no mac68k alignment (64-bit) */
 
 #ifdef __cplusplus
 }

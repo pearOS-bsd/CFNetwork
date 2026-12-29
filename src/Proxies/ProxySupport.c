@@ -44,7 +44,9 @@
 
 
 #if defined(__MACH__)
-#include <JavaScriptGlue/JavaScriptGlue.h>
+/* Modified for pearOS: JavaScriptCore instead of JavaScriptGlue */
+#include "pear_jsc.h"
+#include <dispatch/dispatch.h>
 #include <SystemConfiguration/SystemConfiguration.h>
 
 
@@ -119,8 +121,6 @@ static CONST_STRING_DECL(_kProxySupportNowHeader, "Date")
 #endif	/* __CONSTANT_CFSTRINGS__ */
 
 
-static JSObjectRef _JSDnsResolveFunction(void* context, JSObjectRef ctxt, CFArrayRef args);
-static JSObjectRef _JSPrimaryIpv4AddressesFunction(void* context, JSObjectRef ctxt, CFArrayRef args);
 
 #elif defined(__WIN32__)
 
@@ -926,6 +926,9 @@ _loadJSSupportFile(void) {
 }
 
 
+/* Modified for pearOS: http and https go through PACFetch.inc; ftp is not supported */
+#include "PACFetch.inc"
+
 static CFReadStreamRef _streamForPACFile(CFAllocatorRef alloc, CFURLRef pac, Boolean *isFile) {
     CFStringRef scheme = CFURLCopyScheme(pac);
     CFReadStreamRef stream = NULL;
@@ -939,25 +942,13 @@ static CFReadStreamRef _streamForPACFile(CFAllocatorRef alloc, CFURLRef pac, Boo
     else if ((CFStringCompare(scheme, _kProxySupportHTTPScheme, kCFCompareCaseInsensitive) == kCFCompareEqualTo) ||
              (CFStringCompare(scheme, _kProxySupportHTTPSScheme, kCFCompareCaseInsensitive) == kCFCompareEqualTo))
     {
-        CFHTTPMessageRef msg = CFHTTPMessageCreateRequest(alloc, _kProxySupportGETMethod, pac, kCFHTTPVersion1_0);
-        if (msg) {
-            stream = CFReadStreamCreateForHTTPRequest(alloc, msg);
-			if (stream)
-				CFReadStreamSetProperty(stream, kCFStreamPropertyHTTPShouldAutoredirect, kCFBooleanTrue);
-            CFRelease(msg);
-        }
-    }
-    
-    else if ((CFStringCompare(scheme, _kProxySupportFTPScheme, kCFCompareCaseInsensitive) == kCFCompareEqualTo) ||
-             (CFStringCompare(scheme, _kProxySupportFTPSScheme, kCFCompareCaseInsensitive) == kCFCompareEqualTo))
-    {
-        stream = CFReadStreamCreateWithFTPURL(alloc, pac);
+        stream = _PACStreamForHTTP(alloc, pac);
     }
     return stream;
 }
 
 CFStringRef _stringFromLoadedPACStream(CFAllocatorRef alloc, CFMutableDataRef contents, CFReadStreamRef stream, CFAbsoluteTime *expires) {
-    CFHTTPMessageRef msg = (CFHTTPMessageRef)CFReadStreamCopyProperty(stream, kCFStreamPropertyHTTPResponseHeader);
+    CFHTTPMessageRef msg = _PACCopyResponse(stream);	/* Modified for pearOS */
     CFStringRef result = NULL;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     *expires = now > 1 ? now - 1 : now; // Just some number that's less than now.
@@ -1048,115 +1039,8 @@ _loadPACFile(CFAllocatorRef alloc, CFURLRef pac, CFAbsoluteTime *expires, CFStre
 
 #if !defined(__WIN32__)
 
-/* static */ JSRunRef
-_createJSRuntime(CFAllocatorRef alloc, CFStringRef js_support, CFStringRef js_pac) {
-
-    CFStringRef allCode = CFStringCreateWithFormat(alloc, NULL, CFSTR("%@\n%@\n"), js_support, js_pac);
-    JSRunRef runtime = NULL;
-    if (allCode) {
-        JSLockInterpreter();
-        runtime = JSRunCreate(allCode, 0);
-        JSUnlockInterpreter();
-    }
-    
-    if (!JSRunCheckSyntax(runtime)) {
-        JSRelease(runtime);
-        runtime = NULL;
-    }
-    
-    if (runtime) {
-        
-        JSObjectRef g = JSRunCopyGlobalObject(runtime);
-        JSObjectCallBacks c = {NULL, NULL, NULL, NULL,  NULL, NULL, NULL};
-        
-        if (g) {
-            
-            JSObjectRef func;
-            
-            c.callFunction = (JSObjectCallFunctionProcPtr)_JSDnsResolveFunction;
-            JSLockInterpreter();
-            func = JSObjectCreate(NULL, &c);
-            
-            if (func) {
-                JSObjectSetProperty(g, CFSTR("__dnsResolve"), func);
-                JSRelease(func);
-            }
-            
-            c.callFunction = (JSObjectCallFunctionProcPtr)_JSPrimaryIpv4AddressesFunction;
-            func = JSObjectCreate(NULL, &c);
-            
-            if (func) {
-                JSObjectSetProperty(g, CFSTR("__primaryIPv4Addresses"), func);
-                JSRelease(func);
-            }
-            
-            JSObjectRef strObj = JSObjectCreateWithCFType(CFSTR("MACH"));
-            JSObjectSetProperty(g, CFSTR("__platformName"), strObj);
-            JSRelease(strObj);
-            
-            JSUnlockInterpreter();
-            
-            JSRelease(g);
-        }
-        
-        g = JSRunEvaluate(runtime);
-        if (g) JSRelease(g);
-    }
-    return runtime;
-}
-
-
-/* static */ void
-_freeJSRuntime(JSRunRef runtime) {
-    JSRelease(runtime);
-}
-
-
-/* static */ CFStringRef
-_callPACFunction(CFAllocatorRef alloc, JSRunRef runtime, CFURLRef url, CFStringRef host) {
-
-    JSObjectRef jsResult = NULL;
-    CFStringRef result = NULL;
-    JSObjectRef g = runtime ? JSRunCopyGlobalObject(runtime) : NULL;
-    JSObjectRef func = g ? JSObjectCopyProperty(g, CFSTR("__Apple_FindProxyForURL")) : NULL;
-    
-    if (func) {
-        CFArrayRef cfArgs = NULL;
-        CFMutableArrayRef jsArgs;
-        CFTypeRef args[2];
-        CFURLRef absURL = CFURLCopyAbsoluteURL(url);
-        
-        args[0] = CFURLGetString(absURL);
-        args[1] = host;
-        
-        cfArgs = CFArrayCreate(alloc, args, 2, &kCFTypeArrayCallBacks);
-        CFRelease(absURL);
-        
-        JSLockInterpreter();
-        jsArgs = JSCreateJSArrayFromCFArray(cfArgs);
-        CFRelease(cfArgs);
-        
-        jsResult = JSObjectCallFunction(func, g, jsArgs);
-        JSUnlockInterpreter();
-        JSRelease(func);
-        CFRelease(jsArgs);
-        
-        if (jsResult) {
-            result = (CFStringRef)JSObjectCopyCFValue(jsResult);
-            JSRelease(jsResult);
-            if (result && CFGetTypeID(result) != CFStringGetTypeID()) {
-				CFRelease(result);
-				result = NULL;
-            }
-        }
-    }
-    
-    if (g) JSRelease(g);
-
-    //CFLog(0, CFSTR("FindProxyForURL returned: %@"), result);
-    return result;
-}
-
+/* Modified for pearOS */
+#include "PACRuntime.inc"
 
 #else
 
@@ -2047,93 +1931,6 @@ _resolveDNSName(CFStringRef name) {
     
     return list;
 }
-
-#if defined(__MACH__)
-static JSObjectRef
-_JSDnsResolveFunction(void* context, JSObjectRef ctxt, CFArrayRef args) {
-
-    JSObjectRef result = NULL;
-    
-    if (args && CFArrayGetCount(args) == 1) {
-        
-        CFTypeRef name = JSObjectCopyCFValue((JSObjectRef)CFArrayGetValueAtIndex(args, 0));
-        if (name && CFGetTypeID(name) == CFStringGetTypeID()) {
-            
-            CFArrayRef list = _resolveDNSName((CFStringRef)name);
-            if (list) {
-                result = JSObjectCreateWithCFType(list);
-                CFRelease(list);
-            }
-        }
-        
-        if (name) CFRelease(name);
-    }
-    
-    return result;
-}
-
-
-/* static */ JSObjectRef
-_JSPrimaryIpv4AddressesFunction(void* context, JSObjectRef ctxt, CFArrayRef args) {
-
-    JSObjectRef result = NULL;
-    
-    do {
-        CFStringRef key = NULL;
-        CFDictionaryRef value = NULL;
-        CFStringRef interface = NULL;
-        SCDynamicStoreRef store = SCDynamicStoreCreate(kCFAllocatorDefault, CFSTR("JSEvaluator"), NULL, NULL);
-        
-        if (!store)
-            break;
-        
-        key = SCDynamicStoreKeyCreateNetworkGlobalEntity(kCFAllocatorDefault, kSCDynamicStoreDomainState, kSCEntNetIPv4);
-        if (!key) {
-            CFRelease(store);
-            break;
-        }
-        
-        value = SCDynamicStoreCopyValue(store, key);
-        CFRelease(key);
-        
-        if (!value) {
-            CFRelease(store);
-            break;
-        }
-        
-        interface = CFDictionaryGetValue(value, kSCDynamicStorePropNetPrimaryInterface);
-        if (!interface) {
-            CFRelease(value);
-            CFRelease(store);
-            break;
-        }
-        
-        key = SCDynamicStoreKeyCreateNetworkInterfaceEntity(kCFAllocatorDefault, kSCDynamicStoreDomainState, interface, kSCEntNetIPv4);
-        CFRelease(value);
-
-        if (!key) {
-            CFRelease(store);
-            break;
-        }
-        
-        value = SCDynamicStoreCopyValue(store, key);
-        
-        CFRelease(store);
-
-        if (!value) {
-            break;
-        }
-
-        result = JSObjectCreateWithCFType(value);
-        CFRelease(value);
-        CFRelease(key);
-        
-    } while (0);
-    
-    return result;
-}
-#endif
-
 
 #define BUF_SIZE 4096
 static void releasePACStreamContext(void *info);

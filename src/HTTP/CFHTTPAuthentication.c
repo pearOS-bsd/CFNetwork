@@ -38,7 +38,6 @@
 #include "CFNetworkInternal.h"
 #include "CFHTTPInternal.h"
 #include <CFNetwork/CFHTTPStream.h>
-#include <security_cdsa_utils/cuEnc64.h>
 
 #if defined(__MACH__)
 #include <pthread.h>
@@ -48,11 +47,9 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
-#include "spnegoBlob.h"
+#include "pear_auth.h"	/* Modified for pearOS */
 //#include "spnegoDER.h"
-#include "spnegoKrb.h"
 
-#include "NTLM/NtlmGenerator.h"
 #endif // __MACH__
 
 #if defined(__WIN32__)
