@@ -1,6 +1,7 @@
 # The headers a Mac's SDK would give and the header tree of dyld/tools/sdk (in I) lacks, sourced by build.sh on FreeBSD.
 # In: O (output), W (the dyld/tools/sdk tree), R (this repository), SC (SystemConfiguration repository), SECURITY (Security repository).  Sets CC further.
 SC="${SC:-$R/../SystemConfiguration}"; SECURITY="${SECURITY:-$R/../Security}"
+for p in mDNSResponder libresolv CommonCrypto Libinfo; do [ -d "$W/$p" ] || git clone -q --depth 1 "https://github.com/apple-oss-distributions/$p" "$W/$p"; done
 F="$O/sdk"; rm -rf "$F"; mkdir -p "$F/SystemConfiguration" "$F/Security" "$F/avail/os"
 cp "$SC"/upstream/configd/SystemConfiguration.fproj/*.h "$F/SystemConfiguration/"
 cp -L "$SECURITY"/upstream/apple-Security/header_symlinks/Security/*.h "$F/Security/"
@@ -17,4 +18,4 @@ echo "/* private availability macros: nothing of them is used */" > "$F/avail/Av
 rm -f "$F/Security/Security.h"
 for h in SecBase SecCertificate SecIdentity SecTrust SecPolicy SecKey SecRandom SecItem SecImportExport SecureTransport; do echo "#include <Security/$h.h>"; done > "$F/Security/Security.h"
 # -I: ahead of the tree given with -isystem
-CC="${CC} -I$F/avail -I$F -include $F_/compat/freebsd-prelude.h"
+CC="${CC} -DXNU_PLATFORM_MacOSX=1 -I$F/avail -I$F -include $F_/compat/freebsd-prelude.h"
