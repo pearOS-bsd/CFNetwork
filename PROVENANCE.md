@@ -5,3 +5,6 @@ Everything under `upstream/` is unmodified source of other open projects, copied
 | folder | origin | commit | licence | files |
 |---|---|---|---|---|
 | `upstream/ravynos-CFNetwork` | ravynsoft/ravynos Frameworks/CFNetwork | `60aa4ff4` | MIT (Cocotron) | 77 (1818 KB) |
+| `upstream/apple-CFNetwork` | apple-oss-distributions/CFNetwork, tag `CFNetwork-129.20` | `cebd0add` | APSL 2.0 (`APPLE_LICENSE`) | whole tree |
+
+`src/` holds the files of `upstream/apple-CFNetwork` that are built, adapted for current macOS behaviour (headers and licence notices kept, changes marked `Modified for pearOS`).
