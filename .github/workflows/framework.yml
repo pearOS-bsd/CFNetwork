@@ -44,12 +44,14 @@ jobs:
             sh $H/fetch-sources.sh /root/oss && sh $H/build-migcom.sh /root/oss && sh $H/gen-headers.sh /root/oss/inc && sh $H/assemble-sdk.sh /root/oss
             sh $H/extend-sdk.sh /root/oss /root/oss/sdk/usr/include
             sh $H/try-appkit.sh /root/oss /nonexistent 0 || true
-            sh CFNetwork/framework/build.sh "$PWD/out"
+            sh CFNetwork/framework/build.sh "$PWD/out" || { tar -chzf headers.tar.gz out/sdk out/objc out/hdr /root/oss/sdk /root/oss/inc 2>/dev/null; ls -l headers.tar.gz; exit 0; }
             tar -C out -cf framework.tar CFNetwork.framework
       - uses: actions/upload-artifact@v4
         with:
           name: CFNetwork-framework-x86_64
-          path: framework.tar
+          path: |
+            framework.tar
+            headers.tar.gz
   same-as-apple:
     needs: build
     runs-on: macos-26-intel

@@ -5,6 +5,7 @@ for h in NSCachedURLResponse NSHTTPCookie NSHTTPCookieStorage NSHTTPURLResponse 
 done
 # Foundation.h of the open tree imports the Mac's CoreServices umbrella
 mkdir -p "$H_/CoreServices"; echo '#include <CoreFoundation/CoreFoundation.h>' > "$H_/CoreServices/CoreServices.h"
+cp "${FOUNDATION:-$R/../Foundation}/upstream/ravynos-Foundation/Headers/objc_size_alignment.h" "$H_/"
 # CGFloat and NSComparisonResult of the 64-bit ABI (as Security/build.sh does)
 cp -R "$W/sdk/ravyn" "$H_/ravyn"
 grep -rl "typedef float CGFloat;" "$H_/ravyn" | while read -r f; do sed -i.bak "s/typedef float CGFloat;/typedef double CGFloat;/" "$f"; rm -f "$f.bak"; done
