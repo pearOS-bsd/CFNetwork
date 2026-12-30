@@ -1,3 +1,4 @@
+import socketserver
 #!/usr/bin/env python3
 """The HTTP/1.1 server of urltest.m: python3 -I httpserver.py, prints the port it listens on"""
 import gzip, sys, time, zlib
@@ -86,6 +87,12 @@ class H(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = handle_any
 
 
-server = ThreadingHTTPServer(("127.0.0.1", 0), H)	# a port nobody else has
+class Server(ThreadingHTTPServer):
+    def server_bind(self):	# not HTTPServer's: it looks up the host's name, which takes long on some machines
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
+server = Server(("127.0.0.1", 0), H)	# a port nobody else has
 print(server.server_port, flush=True)
 server.serve_forever()
