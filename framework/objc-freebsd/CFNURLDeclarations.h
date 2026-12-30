@@ -90,11 +90,11 @@ extern const float NSURLSessionTaskPriorityDefault, NSURLSessionTaskPriorityLow,
 - (NSString *)name;
 - (NSString *)value;
 - (NSDate *)expiresDate;
-- (BOOL)isSessionOnly;
+@property (readonly, getter=isSessionOnly) BOOL sessionOnly;
 - (NSString *)domain;
 - (NSString *)path;
-- (BOOL)isSecure;
-- (BOOL)isHTTPOnly;
+@property (readonly, getter=isSecure) BOOL secure;
+@property (readonly, getter=isHTTPOnly) BOOL HTTPOnly;
 @end
 
 @interface NSHTTPCookieStorage : NSObject

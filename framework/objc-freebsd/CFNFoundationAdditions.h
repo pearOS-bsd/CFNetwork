@@ -1,7 +1,29 @@
 /* What framework/src/URL uses of Foundation and the open headers do not declare.  Included after Foundation.h on FreeBSD.  Ours, BSD-2-Clause. */
 #import <Foundation/Foundation.h>
 
-extern NSString *const NSURLErrorFailingURLErrorKey, *const NSURLErrorFailingURLStringErrorKey;
+extern NSString *const NSURLErrorDomain, *const NSURLErrorFailingURLErrorKey, *const NSURLErrorFailingURLStringErrorKey;
+
+/* NSURLError.h, printed by a program on macOS 26.7.2 (the open header declares few of them) */
+#define NSURLErrorCannotCreateFile (-3000L)
+#define NSURLErrorUnknown (-1L)
+#define NSURLErrorCancelled (-999L)
+#define NSURLErrorBadURL (-1000L)
+#define NSURLErrorTimedOut (-1001L)
+#define NSURLErrorUnsupportedURL (-1002L)
+#define NSURLErrorCannotFindHost (-1003L)
+#define NSURLErrorCannotConnectToHost (-1004L)
+#define NSURLErrorNetworkConnectionLost (-1005L)
+#define NSURLErrorHTTPTooManyRedirects (-1007L)
+#define NSURLErrorResourceUnavailable (-1008L)
+#define NSURLErrorRedirectToNonExistentLocation (-1010L)
+#define NSURLErrorBadServerResponse (-1011L)
+#define NSURLErrorZeroByteResource (-1014L)
+#define NSURLErrorCannotDecodeRawData (-1015L)
+#define NSURLErrorCannotDecodeContentData (-1016L)
+#define NSURLErrorCannotParseResponse (-1017L)
+#define NSURLErrorFileDoesNotExist (-1100L)
+#define NSURLErrorSecureConnectionFailed (-1200L)
+#define NSURLErrorServerCertificateUntrusted (-1202L)
 
 @interface NSURLComponents : NSObject
 + (instancetype)componentsWithURL:(NSURL *)url resolvingAgainstBaseURL:(BOOL)resolve;
@@ -51,4 +73,16 @@ extern NSString *const NSURLErrorFailingURLErrorKey, *const NSURLErrorFailingURL
 @end
 @interface NSOperationQueue (CFNAdditions)
 - (void)addOperationWithBlock:(void (^)(void))block;
+@end
+
+#ifndef NSSortStable
+enum { NSSortStable = 1UL << 4 };
+#endif
+@interface NSLocale (CFNAdditions)
++ (instancetype)localeWithLocaleIdentifier:(NSString *)identifier;
+@end
+@interface NSDateFormatter (CFNAdditions)
+- (void)setLocale:(NSLocale *)locale;
+- (void)setTimeZone:(NSTimeZone *)zone;
+- (void)setDateFormat:(NSString *)format;
 @end

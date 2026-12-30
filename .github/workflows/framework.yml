@@ -38,7 +38,7 @@ jobs:
           usesh: true
           run: |
             set -e
-            pkg install -y git python3 perl5 llvm21
+            pkg install -y git python3 perl5 llvm21 sqlite3
             export PATH="/usr/local/llvm21/bin:$PATH"
             H=dyld/tools/sdk
             sh $H/fetch-sources.sh /root/oss && sh $H/build-migcom.sh /root/oss && sh $H/gen-headers.sh /root/oss/inc && sh $H/assemble-sdk.sh /root/oss

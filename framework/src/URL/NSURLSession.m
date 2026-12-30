@@ -673,7 +673,7 @@ static BOOL storable(NSHTTPURLResponse *r)
 			code = NSURLErrorHTTPTooManyRedirects;
 			break;
 		}
-		NSURL *next = [NSURL URLWithString:location relativeToURL:q.URL].absoluteURL;
+		NSURL *next = [[NSURL URLWithString:location relativeToURL:q.URL] absoluteURL];
 		if (!next) {
 			code = NSURLErrorBadServerResponse;
 			break;
