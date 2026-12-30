@@ -15,19 +15,21 @@ for m in "$H"/../src/URL/*.m; do
 	clang $F $R -DCFN_TEST=1 -c "$m" -o "$o" || exit 1
 done
 clang $F "$H/urltest.m" $OBJS -o "$O/urltest" -framework Foundation -framework CFNetwork -framework Security -lz -lsqlite3 || exit 1
-PORT=${PORT:-18643}
 SERVER=
 trap 'kill $SERVER 2>/dev/null' EXIT
-# a server of its own for each run (it counts the requests), on a port of its own; returns when it accepts
+# a server of its own for each run (it counts the requests); sets PORT once it listens
 serve() {
-	PORT=$((PORT + 1))
-	python3 -I "$H/httpserver.py" $PORT > "$O/server.log" 2>&1 & SERVER=$!
-	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-		curl -s -o /dev/null "http://127.0.0.1:$PORT/hello" && return
+	: > "$O/server.port"
+	python3 -I "$H/httpserver.py" > "$O/server.port" 2> "$O/server.log" & SERVER=$!
+	i=0
+	while [ ! -s "$O/server.port" ]; do
+		i=$((i + 1)); [ $i -lt 240 ] || { echo "the test server did not start"; cat "$O/server.log"; exit 1; }
 		sleep 0.5
 	done
-	echo "the test server did not start"; cat "$O/server.log"; exit 1
+	PORT=$(cat "$O/server.port")
 }
+# a hung program ends, it does not hang the job
+limit() { perl -e 'alarm shift; exec @ARGV' 180 "$@"; }
 cd "$O" || exit 1
 bad=0
 for s in ${*:-request response cookie storage stored session delegate cache cached}; do
@@ -36,7 +38,7 @@ for s in ${*:-request response cookie storage stored session delegate cache cach
 		case $s in stored|cached) ;; *) HOMEDIR=$(mktemp -d "$O/home-$w.XXXXXX"); echo "$HOMEDIR" > home-$w.path ;; esac
 		HOMEDIR=$(cat home-$w.path); mkdir -p "$HOMEDIR/Library/Caches"
 		serve
-		CFFIXED_USER_HOME="$HOMEDIR" ./urltest $w $PORT $s > $s.$w 2> $s.$w.err; echo "exit $?" >> $s.$w
+		CFFIXED_USER_HOME="$HOMEDIR" limit ./urltest $w $PORT $s > $s.$w 2> $s.$w.err; echo "exit $?" >> $s.$w
 		kill $SERVER; wait $SERVER 2>/dev/null
 	done
 	n=$(diff $s.system $s.ours | grep -c "^[<>]")
@@ -51,8 +53,8 @@ for p in "system ours" "ours system"; do
 		[ -f home-$1.path ] && [ -f $first.$1 ] || continue
 		HOMEDIR=$(mktemp -d "$O/home-x.XXXXXX"); mkdir -p "$HOMEDIR/Library/Caches"
 		serve
-		CFFIXED_USER_HOME="$HOMEDIR" ./urltest $1 $PORT $first > /dev/null 2>&1
-		CFFIXED_USER_HOME="$HOMEDIR" ./urltest $2 $PORT $s > $s.$1-$2 2>&1; echo "exit $?" >> $s.$1-$2
+		CFFIXED_USER_HOME="$HOMEDIR" limit ./urltest $1 $PORT $first > /dev/null 2>&1
+		CFFIXED_USER_HOME="$HOMEDIR" limit ./urltest $2 $PORT $s > $s.$1-$2 2>&1; echo "exit $?" >> $s.$1-$2
 		kill $SERVER; wait $SERVER 2>/dev/null
 		n=$(diff $s.system $s.$1-$2 | grep -c "^[<>]")
 		echo "$s written by $1, read by $2: $n differ"

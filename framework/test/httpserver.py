@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The HTTP/1.1 server of urltest.m: python3 -I httpserver.py PORT"""
+"""The HTTP/1.1 server of urltest.m: python3 -I httpserver.py, prints the port it listens on"""
 import gzip, sys, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -86,4 +86,6 @@ class H(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = handle_any
 
 
-ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+server = ThreadingHTTPServer(("127.0.0.1", 0), H)	# a port nobody else has
+print(server.server_port, flush=True)
+server.serve_forever()
