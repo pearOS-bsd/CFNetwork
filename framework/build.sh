@@ -33,6 +33,13 @@ for f in "$F_"/src/*.c; do
 	o="$O/o/$(basename "$f" .c).o"; OBJS="$OBJS $o"
 	$CC $INC $FLAGS -c "$f" -o "$o" 2>"$o.log" || { fail=1; echo "FAILED $f"; grep error: "$o.log" | head; }
 done
+# URL loading: Objective-C
+OBJCINC=""
+[ "$(uname)" = Darwin ] || . "$F_/objc-headers.sh"
+for f in "$F_"/src/URL/*.m; do
+	o="$O/o/$(basename "$f" .m).o"; OBJS="$OBJS $o"
+	$CC $OBJCINC $INC -I"$F_/src/URL" -fobjc-arc -fobjc-runtime=macosx-14.0 -fblocks -O1 -g -fPIC -Wno-everything -c "$f" -o "$o" 2>"$o.log" || { fail=1; echo "FAILED $f"; grep error: "$o.log" | head -20; }
+done
 [ $fail = 0 ]
 
 if [ "$(uname)" = Darwin ]; then nm -g -j -U $OBJS; else "$NM" --defined-only --extern-only --format=just-symbols $OBJS; fi | grep '^_' | LC_ALL=C sort -u > "$O/defined.txt"
@@ -43,7 +50,7 @@ V="$O/CFNetwork.framework/Versions/A"; mkdir -p "$V/Resources/en.lproj"
 NAME=/System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork
 if [ "$(uname)" = Darwin ]; then
 	$CC -dynamiclib -install_name $NAME -compatibility_version 1 -current_version 129.20 -Wl,-exported_symbols_list,"$O/exports.txt" -o "$V/CFNetwork" $OBJS \
-		-framework CoreFoundation -framework SystemConfiguration -framework Security -lresolv
+		-framework CoreFoundation -framework Foundation -framework SystemConfiguration -framework Security -lresolv -lz -lsqlite3 -lobjc
 else
 	. "$F_/link-freebsd.sh"
 fi

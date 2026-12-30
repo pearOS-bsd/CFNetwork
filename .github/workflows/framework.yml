@@ -64,8 +64,13 @@ jobs:
           mkdir fw && tar -C fw -xf framework.tar
           codesign -f -s - fw/CFNetwork.framework/Versions/A/CFNetwork
           sh framework/test/run.sh fw "$PWD/out"
+      - name: URL loading, the system's classes and ours
+        run: sh framework/test/run-url.sh "$PWD/out/url"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: cfnetwork-diff
-          path: out/*.*
+          path: |
+            out/*.*
+            out/url/*.system
+            out/url/*.ours*

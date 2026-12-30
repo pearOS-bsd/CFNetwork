@@ -1,0 +1,175 @@
+/*
+ * The URL loading classes as framework/src/URL defines them, for the build on FreeBSD: the open Foundation headers have no NSURLSession and older forms of the
+ * others.  Names, types and values of the public API of macOS.  Ours, BSD-2-Clause.
+ */
+#ifndef CFN_URL_DECLARATIONS_H
+#define CFN_URL_DECLARATIONS_H
+#import <Foundation/NSObject.h>
+#import <Foundation/NSString.h>
+#import <Foundation/NSArray.h>
+#import <Foundation/NSDictionary.h>
+#import <Foundation/NSData.h>
+#import <Foundation/NSDate.h>
+#import <Foundation/NSURL.h>
+#import <Foundation/NSError.h>
+#include <stdint.h>
+
+@class NSInputStream, NSOperationQueue, NSURLCredentialStorage, NSURLSession, NSURLSessionTask;
+
+typedef NSUInteger NSURLRequestCachePolicy;
+enum { NSURLRequestUseProtocolCachePolicy = 0, NSURLRequestReloadIgnoringLocalCacheData = 1, NSURLRequestReturnCacheDataElseLoad = 2, NSURLRequestReturnCacheDataDontLoad = 3,
+	NSURLRequestReloadIgnoringLocalAndRemoteCacheData = 4 };
+typedef NSUInteger NSURLRequestNetworkServiceType;
+typedef NSUInteger NSURLCacheStoragePolicy;
+enum { NSURLCacheStorageAllowed = 0, NSURLCacheStorageAllowedInMemoryOnly = 1, NSURLCacheStorageNotAllowed = 2 };
+typedef NSUInteger NSHTTPCookieAcceptPolicy;
+enum { NSHTTPCookieAcceptPolicyAlways = 0, NSHTTPCookieAcceptPolicyNever = 1, NSHTTPCookieAcceptPolicyOnlyFromMainDocumentDomain = 2 };
+typedef NSString *NSHTTPCookiePropertyKey;
+typedef NSString *NSHTTPCookieStringPolicy;
+typedef NSInteger NSURLSessionTaskState;
+enum { NSURLSessionTaskStateRunning = 0, NSURLSessionTaskStateSuspended = 1, NSURLSessionTaskStateCanceling = 2, NSURLSessionTaskStateCompleted = 3 };
+typedef NSInteger NSURLSessionResponseDisposition;
+enum { NSURLSessionResponseCancel = 0, NSURLSessionResponseAllow = 1 };
+
+extern NSHTTPCookiePropertyKey const NSHTTPCookieName, NSHTTPCookieValue, NSHTTPCookieOriginURL, NSHTTPCookieVersion, NSHTTPCookieDomain, NSHTTPCookiePath, NSHTTPCookieSecure,
+	NSHTTPCookieExpires, NSHTTPCookieComment, NSHTTPCookieCommentURL, NSHTTPCookieDiscard, NSHTTPCookieMaximumAge, NSHTTPCookiePort, NSHTTPCookieSameSitePolicy;
+extern NSHTTPCookieStringPolicy const NSHTTPCookieSameSiteLax, NSHTTPCookieSameSiteStrict;
+extern NSString *const NSHTTPCookieManagerCookiesChangedNotification, *const NSHTTPCookieManagerAcceptPolicyChangedNotification;
+extern const int64_t NSURLSessionTransferSizeUnknown;
+extern const float NSURLSessionTaskPriorityDefault, NSURLSessionTaskPriorityLow, NSURLSessionTaskPriorityHigh;
+
+@interface NSURLRequest : NSObject
++ (instancetype)requestWithURL:(NSURL *)url;
++ (instancetype)requestWithURL:(NSURL *)url cachePolicy:(NSURLRequestCachePolicy)policy timeoutInterval:(NSTimeInterval)t;
+- (instancetype)initWithURL:(NSURL *)url;
+- (instancetype)initWithURL:(NSURL *)url cachePolicy:(NSURLRequestCachePolicy)policy timeoutInterval:(NSTimeInterval)t;
+- (NSURL *)URL;
+- (NSURL *)mainDocumentURL;
+- (NSURLRequestCachePolicy)cachePolicy;
+- (NSTimeInterval)timeoutInterval;
+- (NSString *)HTTPMethod;
+- (NSDictionary *)allHTTPHeaderFields;
+- (NSString *)valueForHTTPHeaderField:(NSString *)field;
+- (NSData *)HTTPBody;
+- (BOOL)HTTPShouldHandleCookies;
+@end
+
+@interface NSMutableURLRequest : NSURLRequest
+- (void)setURL:(NSURL *)url;
+- (void)setMainDocumentURL:(NSURL *)url;
+- (void)setHTTPMethod:(NSString *)method;
+- (void)setHTTPBody:(NSData *)body;
+- (void)setValue:(NSString *)value forHTTPHeaderField:(NSString *)field;
+- (void)addValue:(NSString *)value forHTTPHeaderField:(NSString *)field;
+@end
+
+@interface NSURLResponse : NSObject
+- (instancetype)initWithURL:(NSURL *)url MIMEType:(NSString *)mime expectedContentLength:(NSInteger)length textEncodingName:(NSString *)encoding;
+- (NSURL *)URL;
+- (NSString *)MIMEType;
+- (long long)expectedContentLength;
+- (NSString *)textEncodingName;
+- (NSString *)suggestedFilename;
+@end
+
+@interface NSHTTPURLResponse : NSURLResponse
+- (instancetype)initWithURL:(NSURL *)url statusCode:(NSInteger)status HTTPVersion:(NSString *)version headerFields:(NSDictionary *)fields;
+- (NSInteger)statusCode;
+- (NSDictionary *)allHeaderFields;
+- (NSString *)valueForHTTPHeaderField:(NSString *)field;
++ (NSString *)localizedStringForStatusCode:(NSInteger)code;
+@end
+
+@interface NSHTTPCookie : NSObject
++ (NSHTTPCookie *)cookieWithProperties:(NSDictionary *)properties;
++ (NSDictionary *)requestHeaderFieldsWithCookies:(NSArray *)cookies;
++ (NSArray *)cookiesWithResponseHeaderFields:(NSDictionary *)fields forURL:(NSURL *)url;
+- (instancetype)initWithProperties:(NSDictionary *)properties;
+- (NSDictionary *)properties;
+- (NSUInteger)version;
+- (NSString *)name;
+- (NSString *)value;
+- (NSDate *)expiresDate;
+- (BOOL)isSessionOnly;
+- (NSString *)domain;
+- (NSString *)path;
+- (BOOL)isSecure;
+- (BOOL)isHTTPOnly;
+@end
+
+@interface NSHTTPCookieStorage : NSObject
++ (NSHTTPCookieStorage *)sharedHTTPCookieStorage;
+- (NSArray *)cookies;
+- (void)setCookie:(NSHTTPCookie *)cookie;
+- (void)deleteCookie:(NSHTTPCookie *)cookie;
+- (void)removeCookiesSinceDate:(NSDate *)date;
+- (NSArray *)cookiesForURL:(NSURL *)url;
+- (void)setCookies:(NSArray *)cookies forURL:(NSURL *)url mainDocumentURL:(NSURL *)main;
+- (NSHTTPCookieAcceptPolicy)cookieAcceptPolicy;
+@end
+
+@interface NSCachedURLResponse : NSObject
+- (instancetype)initWithResponse:(NSURLResponse *)response data:(NSData *)data;
+- (instancetype)initWithResponse:(NSURLResponse *)response data:(NSData *)data userInfo:(NSDictionary *)info storagePolicy:(NSURLCacheStoragePolicy)policy;
+- (NSURLResponse *)response;
+- (NSData *)data;
+- (NSDictionary *)userInfo;
+- (NSURLCacheStoragePolicy)storagePolicy;
+@end
+
+@interface NSURLCache : NSObject
++ (NSURLCache *)sharedURLCache;
+- (instancetype)initWithMemoryCapacity:(NSUInteger)memory diskCapacity:(NSUInteger)disk diskPath:(NSString *)path;
+- (NSCachedURLResponse *)cachedResponseForRequest:(NSURLRequest *)request;
+- (void)storeCachedResponse:(NSCachedURLResponse *)cached forRequest:(NSURLRequest *)request;
+- (void)removeCachedResponseForRequest:(NSURLRequest *)request;
+- (void)removeAllCachedResponses;
+@end
+
+@interface NSURLSessionConfiguration : NSObject
++ (NSURLSessionConfiguration *)defaultSessionConfiguration;
++ (NSURLSessionConfiguration *)ephemeralSessionConfiguration;
+@end
+
+@interface NSURLSessionTask : NSObject
+- (void)resume;
+- (void)cancel;
+@end
+@interface NSURLSessionDataTask : NSURLSessionTask
+@end
+@interface NSURLSessionUploadTask : NSURLSessionDataTask
+@end
+@interface NSURLSessionDownloadTask : NSURLSessionTask
+@end
+
+@protocol NSURLSessionDelegate <NSObject>
+@optional
+- (void)URLSession:(NSURLSession *)session didBecomeInvalidWithError:(NSError *)error;
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+	completionHandler:(void (^)(NSURLRequest *))handler;
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveResponse:(NSURLResponse *)response
+	completionHandler:(void (^)(NSURLSessionResponseDisposition))handler;
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data;
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error;
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task didFinishDownloadingToURL:(NSURL *)location;
+@end
+
+@interface NSURLSession : NSObject
++ (NSURLSession *)sharedSession;
++ (NSURLSession *)sessionWithConfiguration:(NSURLSessionConfiguration *)configuration;
++ (NSURLSession *)sessionWithConfiguration:(NSURLSessionConfiguration *)configuration delegate:(id<NSURLSessionDelegate>)delegate delegateQueue:(NSOperationQueue *)queue;
+- (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request;
+- (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))handler;
+- (NSURLSessionDataTask *)dataTaskWithURL:(NSURL *)url;
+- (NSURLSessionDataTask *)dataTaskWithURL:(NSURL *)url completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))handler;
+- (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)data;
+- (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)data completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))handler;
+- (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)file;
+- (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)file completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))handler;
+- (NSURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)request;
+- (NSURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))handler;
+- (NSURLSessionDownloadTask *)downloadTaskWithURL:(NSURL *)url;
+- (NSURLSessionDownloadTask *)downloadTaskWithURL:(NSURL *)url completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))handler;
+@end
+
+#endif

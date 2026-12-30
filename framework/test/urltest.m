@@ -1,0 +1,369 @@
+/* The URL loading classes, the system's or ours: urltest system|ours PORT SECTION.  Ours are the classes of framework/src/URL built into this program under
+ * the names PEAR... (test/run-url.sh), so that both can live in one process.  The output of the two runs must be equal. */
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+
+static BOOL ours;
+static NSString *base;
+
+static Class C(NSString *name)
+{
+	Class c = NSClassFromString(ours ? [@"PEAR" stringByAppendingString:[name substringFromIndex:2]] : name);
+	if (!c) { printf("no class %s\n", name.UTF8String); exit(1); }
+	return c;
+}
+
+static void P(NSString *f, ...)
+{
+	va_list a;
+	va_start(a, f);
+	NSString *s = [[NSString alloc] initWithFormat:f arguments:a];
+	va_end(a);
+	printf("%s\n", s.UTF8String);
+}
+
+static NSString *dictLine(NSDictionary *d)
+{
+	NSMutableArray *a = [NSMutableArray array];
+	for (NSString *k in [d.allKeys sortedArrayUsingSelector:@selector(compare:)])
+		[a addObject:[NSString stringWithFormat:@"%@=%@", k, d[k]]];
+	return [a componentsJoinedByString:@" | "];
+}
+
+static NSURL *U(NSString *s) { return [NSURL URLWithString:[s hasPrefix:@"/"] ? [base stringByAppendingString:s] : s]; }
+
+static void request(void)
+{
+	NSURLRequest *r = [C(@"NSURLRequest") requestWithURL:U(@"http://example.com/a?b=1")];
+	P(@"url %@", r.URL);
+	P(@"method %@ timeout %g policy %lu", r.HTTPMethod, r.timeoutInterval, (unsigned long)r.cachePolicy);
+	P(@"cookies %d pipelining %d cellular %d main %@ service %lu", r.HTTPShouldHandleCookies, r.HTTPShouldUsePipelining, r.allowsCellularAccess, r.mainDocumentURL, (unsigned long)r.networkServiceType);
+	P(@"headers %@ body %@ stream %@", r.allHTTPHeaderFields, r.HTTPBody, r.HTTPBodyStream);
+	NSMutableURLRequest *m = [r mutableCopy];
+	P(@"mutable %d equal %d", [m isKindOfClass:C(@"NSMutableURLRequest")], [m isEqual:r]);
+	[m setValue:@"1" forHTTPHeaderField:@"X-Test"];
+	[m setValue:@"text/plain" forHTTPHeaderField:@"content-type"];
+	[m addValue:@"2" forHTTPHeaderField:@"x-test"];
+	P(@"headers %@", dictLine(m.allHTTPHeaderFields));
+	P(@"get %@ %@", [m valueForHTTPHeaderField:@"x-TEST"], [m valueForHTTPHeaderField:@"Content-Type"]);
+	[m setValue:nil forHTTPHeaderField:@"X-TEST"];
+	P(@"headers %@", dictLine(m.allHTTPHeaderFields));
+	m.HTTPMethod = @"POST";
+	m.HTTPBody = [@"abc" dataUsingEncoding:NSUTF8StringEncoding];
+	m.timeoutInterval = 5;
+	m.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+	P(@"equal %d original %@ headers %@", [m isEqual:r], r.HTTPMethod, r.allHTTPHeaderFields);
+	NSURLRequest *c = [m copy];
+	P(@"copy %@ %g %lu %lu mutable %d", c.HTTPMethod, c.timeoutInterval, (unsigned long)c.cachePolicy, (unsigned long)c.HTTPBody.length, [c respondsToSelector:@selector(setHTTPMethod:)] && [c isKindOfClass:C(@"NSMutableURLRequest")]);
+	NSURLRequest *t = [C(@"NSURLRequest") requestWithURL:U(@"http://example.com/") cachePolicy:NSURLRequestReturnCacheDataElseLoad timeoutInterval:9];
+	P(@"%g %lu", t.timeoutInterval, (unsigned long)t.cachePolicy);
+}
+
+static void responseLine(NSURLResponse *r)
+{
+	P(@"mime %@ length %lld encoding %@ file %@", r.MIMEType, r.expectedContentLength, r.textEncodingName, r.suggestedFilename);
+}
+
+static void response(void)
+{
+	NSArray *cases = @[
+		@[@"http://example.com/dir/page", @{@"Content-Type": @"text/html; charset=UTF-8", @"Content-Length": @"12"}],
+		@[@"http://example.com/dir/", @{@"content-type": @"TEXT/Plain;charset=\"iso-8859-1\""}],
+		@[@"http://example.com/a.tar.gz", @{@"Content-Disposition": @"attachment; filename=\"r e.txt\"", @"Content-Type": @"text/plain"}],
+		@[@"http://example.com/x", @{}],
+		@[@"http://example.com/name%20x.png", @{@"Content-Type": @"image/png", @"Content-Length": @"abc"}],
+		@[@"http://example.com/", @{@"Content-Type": @"application/json"}],
+		@[@"http://example.com/d", @{@"Content-Disposition": @"inline; filename=../../etc/passwd"}],
+	];
+	for (NSArray *k in cases) {
+		NSHTTPURLResponse *r = [[C(@"NSHTTPURLResponse") alloc] initWithURL:U(k[0]) statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:k[1]];
+		responseLine(r);
+		P(@"status %ld headers %@ value %@", (long)r.statusCode, dictLine(r.allHeaderFields), [r valueForHTTPHeaderField:@"CONTENT-TYPE"]);
+	}
+	NSURLResponse *p = [[C(@"NSURLResponse") alloc] initWithURL:U(@"file:///tmp/a.txt") MIMEType:@"text/plain" expectedContentLength:7 textEncodingName:nil];
+	responseLine(p);
+	for (int code = 100; code < 520; code++) {
+		NSString *s = [C(@"NSHTTPURLResponse") localizedStringForStatusCode:code];
+		if (code % 100 < 32 || code == 451) P(@"%d %@", code, s);
+	}
+}
+
+static void cookieLine(NSHTTPCookie *c)
+{
+	double e = c.expiresDate.timeIntervalSinceNow;
+	P(@"  %@=%@ domain %@ path %@ version %lu secure %d httponly %d session %d expires %@ samesite %@ comment %@ url %@ ports %@", c.name, c.value, c.domain, c.path,
+		(unsigned long)c.version, c.secure, c.HTTPOnly, c.sessionOnly, c.expiresDate ? [NSString stringWithFormat:@"%g days", round(e / 8640) / 10] : @"none", c.sameSitePolicy, c.comment, c.commentURL,
+		[c.portList componentsJoinedByString:@","]);
+}
+
+static NSArray *parse(NSString *header, NSString *url) { return [C(@"NSHTTPCookie") cookiesWithResponseHeaderFields:@{@"Set-Cookie": header} forURL:U(url)]; }
+
+static void cookie(void)
+{
+	NSArray *headers = @[
+		@"a=1", @"a=1; Path=/x/y", @"a=1; Domain=example.com", @"a=1; Domain=.example.com; Secure; HttpOnly", @"a=1; Max-Age=100", @"a=1; Max-Age=0",
+		@"a=1; Expires=Wed, 18 May 2033 03:33:20 GMT", @"a=1; Expires=Thu, 01-Jan-1970 00:00:01 GMT", @"a=1; SameSite=Lax", @"a=1; SameSite=Strict", @"a=1; SameSite=None",
+		@"a=\"q v\"; Path=/", @"  a = 1 ; path = / ", @"=novalue", @"noequals", @"a=", @"a=1; Domain=other.org", @"a=b=c",
+		@"a=1; Expires=Wed, 18 May 2033 03:33:20 GMT, b=2; Path=/", @"a=1, b=2, c=3; Secure", @"a=1; Version=1; Comment=hi; Port=\"80,81\"", @"__Secure-a=1", @"__Host-a=1; Secure; Path=/",
+	];
+	for (NSString *h in headers) {
+		NSArray *a = parse(h, @"http://www.example.com/dir/page");
+		P(@"[%@] %lu", h, (unsigned long)a.count);
+		for (NSHTTPCookie *c in a) cookieLine(c);
+	}
+	NSMutableArray *all = [NSMutableArray array];
+	[all addObjectsFromArray:parse(@"z=26; Path=/", @"http://www.example.com/")];
+	[all addObjectsFromArray:parse(@"y=25; Path=/dir", @"http://www.example.com/")];
+	P(@"request %@", dictLine([C(@"NSHTTPCookie") requestHeaderFieldsWithCookies:all]));
+	NSHTTPCookie *p = [C(@"NSHTTPCookie") cookieWithProperties:@{NSHTTPCookieName: @"n", NSHTTPCookieValue: @"v", NSHTTPCookieDomain: @"example.com", NSHTTPCookiePath: @"/"}];
+	cookieLine(p);
+	P(@"properties %@", [[p.properties.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@" "]);
+	P(@"missing %@ %@", [C(@"NSHTTPCookie") cookieWithProperties:@{NSHTTPCookieName: @"n", NSHTTPCookieValue: @"v"}], [C(@"NSHTTPCookie") cookieWithProperties:@{NSHTTPCookieValue: @"v", NSHTTPCookieDomain: @"d", NSHTTPCookiePath: @"/"}]);
+}
+
+static void listCookies(NSHTTPCookieStorage *s, NSString *url)
+{
+	NSArray *a = [s cookiesForURL:U(url)];
+	NSMutableArray *n = [NSMutableArray array];
+	for (NSHTTPCookie *c in a) [n addObject:[NSString stringWithFormat:@"%@=%@", c.name, c.value]];
+	P(@"for %@: %@", url, [n componentsJoinedByString:@" "]);
+}
+
+static void storage(void)
+{
+	NSHTTPCookieStorage *s = [C(@"NSHTTPCookieStorage") sharedHTTPCookieStorage];
+	for (NSHTTPCookie *c in s.cookies.copy) [s deleteCookie:c];
+	P(@"policy %lu", (unsigned long)s.cookieAcceptPolicy);
+	for (NSHTTPCookie *c in parse(@"host=1", @"http://www.example.com/")) [s setCookie:c];
+	for (NSHTTPCookie *c in parse(@"dom=2; Domain=example.com", @"http://www.example.com/")) [s setCookie:c];
+	for (NSHTTPCookie *c in parse(@"deep=3; Path=/a/b", @"http://www.example.com/")) [s setCookie:c];
+	for (NSHTTPCookie *c in parse(@"sec=4; Secure; Max-Age=900", @"http://www.example.com/")) [s setCookie:c];
+	for (NSString *u in @[@"http://www.example.com/", @"https://www.example.com/a/b/c", @"http://www.example.com/a/bc", @"http://example.com/", @"http://sub.www.example.com/", @"http://badexample.com/"])
+		listCookies(s, u);
+	for (NSHTTPCookie *c in parse(@"host=changed", @"http://www.example.com/")) [s setCookie:c];
+	listCookies(s, @"http://www.example.com/");
+	P(@"count %lu", (unsigned long)s.cookies.count);
+	for (NSHTTPCookie *c in parse(@"host=x; Max-Age=0", @"http://www.example.com/")) [s setCookie:c];
+	listCookies(s, @"http://www.example.com/");
+	[s setCookies:parse(@"m=1; Domain=tracker.net", @"http://tracker.net/") forURL:U(@"http://tracker.net/") mainDocumentURL:U(@"http://www.example.com/")];
+	P(@"count %lu", (unsigned long)s.cookies.count);
+	[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2]];
+}
+
+/* a second process: what the first one stored on disk */
+static void stored(void)
+{
+	NSHTTPCookieStorage *s = [C(@"NSHTTPCookieStorage") sharedHTTPCookieStorage];
+	NSArray *a = [s.cookies sortedArrayUsingComparator:^(NSHTTPCookie *x, NSHTTPCookie *y) { return [x.name compare:y.name]; }];
+	P(@"loaded %lu", (unsigned long)a.count);
+	for (NSHTTPCookie *c in a) cookieLine(c);
+}
+
+static void errLine(NSError *e)
+{
+	if (e) P(@"error %@ %ld url %@", e.domain, (long)e.code, [[e.userInfo[NSURLErrorFailingURLStringErrorKey] description] stringByReplacingOccurrencesOfString:base withString:@"BASE"]);
+	else P(@"error none");
+}
+
+static void show(NSData *d, NSURLResponse *r, NSError *e)
+{
+	errLine(e);
+	if (r) {
+		NSHTTPURLResponse *h = (NSHTTPURLResponse *)r;
+		P(@"url %@", [r.URL.absoluteString stringByReplacingOccurrencesOfString:base withString:@"BASE"]);
+		responseLine(r);
+		if ([r respondsToSelector:@selector(statusCode)]) P(@"status %ld", (long)h.statusCode);
+	}
+	if (d.length > 2000) P(@"data %lu bytes", (unsigned long)d.length);
+	else if (d) P(@"data [%@]", [[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding]);
+	else P(@"data nil");
+}
+
+static void fetch(NSURLSession *s, NSURLRequest *rq)
+{
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	P(@"== %@ %@", rq.HTTPMethod, [rq.URL.absoluteString stringByReplacingOccurrencesOfString:base withString:@"BASE"]);
+	NSURLSessionDataTask *t = [s dataTaskWithRequest:rq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+		show(d, r, e);
+		dispatch_semaphore_signal(done);
+	}];
+	[t resume];
+	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+}
+
+static NSMutableURLRequest *M(NSString *url, NSString *method, NSString *body)
+{
+	NSMutableURLRequest *r = [C(@"NSMutableURLRequest") requestWithURL:U(url)];
+	r.HTTPMethod = method;
+	if (body) r.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
+	return r;
+}
+
+static void session(void)
+{
+	NSURLSessionConfiguration *c = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+	P(@"config %g %g %lu %d %lu %ld", c.timeoutIntervalForRequest, c.timeoutIntervalForResource, (unsigned long)c.requestCachePolicy, c.HTTPShouldSetCookies, (unsigned long)c.HTTPCookieAcceptPolicy, (long)c.HTTPMaximumConnectionsPerHost);
+	c.HTTPAdditionalHeaders = @{@"X-Extra": @"session", @"X-Test": @"session"};
+	NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:c];
+	for (NSString *p in @[@"/hello", @"/echo", @"/chunked", @"/gzip", @"/deflate", @"/status/404", @"/status/500", @"/status/204", @"/redirect", @"/loop", @"/close", @"/large", @"/nothing"])
+		fetch(s, [C(@"NSURLRequest") requestWithURL:U(p)]);
+	NSMutableURLRequest *r = M(@"/echo", @"POST", @"a=1&b=2");
+	[r setValue:@"request" forHTTPHeaderField:@"X-Test"];
+	fetch(s, r);
+	r = M(@"/echo", @"PUT", @"put body");
+	[r setValue:@"text/x-thing" forHTTPHeaderField:@"Content-Type"];
+	fetch(s, r);
+	fetch(s, M(@"/hello", @"HEAD", nil));
+	fetch(s, M(@"/echo", @"DELETE", nil));
+	fetch(s, M(@"/echo", @"POST", nil));
+	for (NSString *p in @[@"/r301", @"/r302", @"/r303", @"/r307", @"/r308"])
+		fetch(s, M(p, @"POST", @"payload"));
+	fetch(s, M(@"/setcookie", @"GET", nil));
+	fetch(s, M(@"/echo", @"GET", nil));
+	fetch(s, M(@"/setcookie-redirect", @"GET", nil));
+	r = M(@"/echo", @"GET", nil);
+	r.HTTPShouldHandleCookies = NO;
+	fetch(s, r);
+	r = M(@"/slow", @"GET", nil);
+	r.timeoutInterval = 1;
+	fetch(s, r);
+	fetch(s, M(@"http://127.0.0.1:1/", @"GET", nil));
+	fetch(s, M(@"http://no-such-host.invalid/", @"GET", nil));
+	fetch(s, M(@"foo://bar/", @"GET", nil));
+
+	__block BOOL ran = NO;
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	NSURLSessionDataTask *t = [s dataTaskWithURL:U(@"/slow") completionHandler:^(NSData *d, NSURLResponse *rs, NSError *e) { show(d, rs, e); ran = YES; dispatch_semaphore_signal(done); }];
+	P(@"state %ld id>0 %d original %d", (long)t.state, t.taskIdentifier > 0, t.originalRequest != nil);
+	[t resume];
+	P(@"state %ld", (long)t.state);
+	[NSThread sleepForTimeInterval:0.5];
+	[t cancel];
+	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+	P(@"state %ld error %ld", (long)t.state, (long)t.error.code);
+
+	dispatch_semaphore_t dl = dispatch_semaphore_create(0);
+	[[s downloadTaskWithURL:U(@"/large") completionHandler:^(NSURL *loc, NSURLResponse *rs, NSError *e) {
+		errLine(e);
+		responseLine(rs);
+		P(@"downloaded %lu bytes, file %d prefix %@", (unsigned long)[NSData dataWithContentsOfURL:loc].length, loc.isFileURL, [loc.lastPathComponent substringToIndex:10]);
+		dispatch_semaphore_signal(dl);
+	}] resume];
+	dispatch_semaphore_wait(dl, DISPATCH_TIME_FOREVER);
+
+	[[s uploadTaskWithRequest:M(@"/echo", @"POST", nil) fromData:[@"uploaded" dataUsingEncoding:NSUTF8StringEncoding] completionHandler:^(NSData *d, NSURLResponse *rs, NSError *e) {
+		show(d, rs, e);
+		dispatch_semaphore_signal(dl);
+	}] resume];
+	dispatch_semaphore_wait(dl, DISPATCH_TIME_FOREVER);
+	[s invalidateAndCancel];
+}
+
+@interface Delegate : NSObject <NSURLSessionDataDelegate, NSURLSessionDownloadDelegate>
+@property (strong) dispatch_semaphore_t done;
+@property (strong) NSMutableData *data;
+@property BOOL follow;
+@property NSURLSessionResponseDisposition disposition;
+@end
+
+@implementation Delegate
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t willPerformHTTPRedirection:(NSHTTPURLResponse *)r newRequest:(NSURLRequest *)q completionHandler:(void (^)(NSURLRequest *))h
+{
+	P(@"redirect %ld to %@ %@", (long)r.statusCode, q.HTTPMethod, q.URL.path);
+	h(self.follow ? q : nil);
+}
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveResponse:(NSURLResponse *)r completionHandler:(void (^)(NSURLSessionResponseDisposition))h
+{
+	P(@"response %ld", (long)((NSHTTPURLResponse *)r).statusCode);
+	h(self.disposition);
+}
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveData:(NSData *)d { [self.data appendData:d]; }
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e
+{
+	P(@"complete data %lu state %ld received %lld expected %lld main %d", (unsigned long)self.data.length, (long)t.state, t.countOfBytesReceived, t.countOfBytesExpectedToReceive, NSThread.isMainThread);
+	errLine(e);
+	dispatch_semaphore_signal(self.done);
+}
+- (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)t didFinishDownloadingToURL:(NSURL *)u { P(@"finished %lu bytes", (unsigned long)[NSData dataWithContentsOfURL:u].length); }
+- (void)URLSession:(NSURLSession *)s didBecomeInvalidWithError:(NSError *)e { P(@"invalid %ld", (long)e.code); dispatch_semaphore_signal(self.done); }
+@end
+
+static void delegate(void)
+{
+	Delegate *d = [Delegate new];
+	d.done = dispatch_semaphore_create(0);
+	NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration] delegate:d delegateQueue:nil];
+	for (int i = 0; i < 4; i++) {
+		d.data = [NSMutableData data];
+		d.follow = i != 1;
+		d.disposition = i == 3 ? NSURLSessionResponseCancel : NSURLSessionResponseAllow;
+		[[s dataTaskWithURL:U(i < 2 ? @"/redirect" : @"/large")] resume];
+		dispatch_semaphore_wait(d.done, DISPATCH_TIME_FOREVER);
+	}
+	d.data = [NSMutableData data];
+	[[s downloadTaskWithURL:U(@"/large")] resume];
+	dispatch_semaphore_wait(d.done, DISPATCH_TIME_FOREVER);
+	[s finishTasksAndInvalidate];
+	dispatch_semaphore_wait(d.done, DISPATCH_TIME_FOREVER);
+}
+
+static void cache(void)
+{
+	NSURLCache *k = [C(@"NSURLCache") sharedURLCache];
+	[k removeAllCachedResponses];
+	[NSThread sleepForTimeInterval:1];
+	P(@"capacity %lu %lu", (unsigned long)k.memoryCapacity, (unsigned long)k.diskCapacity);
+	NSURLSessionConfiguration *c = [C(@"NSURLSessionConfiguration") defaultSessionConfiguration];
+	P(@"shared %d", c.URLCache == k);
+	NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:c];
+	for (NSString *p in @[@"/cache", @"/cache", @"/nostore", @"/nostore"]) {
+		fetch(s, [C(@"NSURLRequest") requestWithURL:U(p)]);
+		[NSThread sleepForTimeInterval:0.3];
+	}
+	NSURLRequest *rq = [C(@"NSURLRequest") requestWithURL:U(@"/cache")];
+	NSCachedURLResponse *cr = [k cachedResponseForRequest:rq];
+	P(@"stored %d %@ policy %lu status %ld", cr != nil, [[NSString alloc] initWithData:cr.data encoding:4], (unsigned long)cr.storagePolicy, (long)((NSHTTPURLResponse *)cr.response).statusCode);
+	P(@"nostore %d", [k cachedResponseForRequest:[C(@"NSURLRequest") requestWithURL:U(@"/nostore")]] != nil);
+	fetch(s, [C(@"NSURLRequest") requestWithURL:U(@"/cache") cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:10]);
+	[NSThread sleepForTimeInterval:0.3];
+	fetch(s, [C(@"NSURLRequest") requestWithURL:U(@"/cache") cachePolicy:NSURLRequestReturnCacheDataDontLoad timeoutInterval:10]);
+	fetch(s, [C(@"NSURLRequest") requestWithURL:U(@"/hello?never") cachePolicy:NSURLRequestReturnCacheDataDontLoad timeoutInterval:10]);
+	/* for the second process */
+	NSURL *u = [NSURL URLWithString:@"http://disk.example.com/small"];
+	NSHTTPURLResponse *h = [[C(@"NSHTTPURLResponse") alloc] initWithURL:u statusCode:201 HTTPVersion:@"HTTP/1.1" headerFields:@{@"Content-Type": @"text/plain; charset=utf-8", @"Cache-Control": @"max-age=3600"}];
+	[k storeCachedResponse:[[C(@"NSCachedURLResponse") alloc] initWithResponse:h data:[@"small on disk" dataUsingEncoding:4]] forRequest:[C(@"NSURLRequest") requestWithURL:u]];
+	NSURL *u2 = [NSURL URLWithString:@"http://disk.example.com/big"];
+	h = [[C(@"NSHTTPURLResponse") alloc] initWithURL:u2 statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:@{@"Cache-Control": @"max-age=3600"}];
+	[k storeCachedResponse:[[C(@"NSCachedURLResponse") alloc] initWithResponse:h data:[NSMutableData dataWithLength:100000]] forRequest:[C(@"NSURLRequest") requestWithURL:u2]];
+	[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:8]];
+}
+
+static void cached(void)
+{
+	NSURLCache *k = [C(@"NSURLCache") sharedURLCache];
+	for (NSString *p in @[@"http://disk.example.com/small", @"http://disk.example.com/big", @"http://disk.example.com/none"]) {
+		NSCachedURLResponse *cr = [k cachedResponseForRequest:[C(@"NSURLRequest") requestWithURL:U(p)]];
+		P(@"%@: %d bytes %lu status %ld", p, cr != nil, (unsigned long)cr.data.length, (long)((NSHTTPURLResponse *)cr.response).statusCode);
+		if (cr) {
+			responseLine(cr.response);
+			P(@"headers %@", dictLine(((NSHTTPURLResponse *)cr.response).allHeaderFields));
+		}
+	}
+	P(@"disk used %d", k.currentDiskUsage > 0);
+}
+
+int main(int argc, char **argv)
+{
+	@autoreleasepool {
+		if (argc < 4) { fprintf(stderr, "usage: urltest system|ours PORT SECTION\n"); return 2; }
+		setvbuf(stdout, NULL, _IOLBF, 0);
+		ours = !strcmp(argv[1], "ours");
+		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
+		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }};
+		void (^run)(void) = sections[@(argv[3])];
+		if (!run) return 2;
+		run();
+	}
+	return 0;
+}

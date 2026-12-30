@@ -1,0 +1,62 @@
+#!/bin/sh
+# sh framework/test/run-url.sh [OUTDIR] [SECTION ...]     on a Mac: urltest with the system's URL loading classes and with ours (framework/src/URL built into
+# the same program under the names PEAR...), section by section, and compared.
+H="$(cd "$(dirname "$0")" && pwd)"; O="${1:-$H/../out-url}"; mkdir -p "$O"; O="$(cd "$O" && pwd)"
+[ $# -ge 1 ] && shift
+R=""
+for c in URLRequest MutableURLRequest URLResponse HTTPURLResponse HTTPCookie HTTPCookieStorage CachedURLResponse URLCache URLSession URLSessionConfiguration \
+	URLSessionTask URLSessionDataTask URLSessionUploadTask URLSessionDownloadTask; do
+	R="$R -DNS$c=PEAR$c"
+done
+F="-arch x86_64 -mmacosx-version-min=14.0 -fobjc-arc -w"
+OBJS=""
+for m in "$H"/../src/URL/*.m; do
+	o="$O/$(basename "$m" .m).o"; OBJS="$OBJS $o"
+	clang $F $R -DCFN_TEST=1 -c "$m" -o "$o" || exit 1
+done
+clang $F "$H/urltest.m" $OBJS -o "$O/urltest" -framework Foundation -framework CFNetwork -framework Security -lz -lsqlite3 || exit 1
+PORT=${PORT:-18643}
+SERVER=
+trap 'kill $SERVER 2>/dev/null' EXIT
+# a server of its own for each run (it counts the requests), on a port of its own; returns when it accepts
+serve() {
+	PORT=$((PORT + 1))
+	python3 -I "$H/httpserver.py" $PORT > "$O/server.log" 2>&1 & SERVER=$!
+	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+		curl -s -o /dev/null "http://127.0.0.1:$PORT/hello" && return
+		sleep 0.5
+	done
+	echo "the test server did not start"; cat "$O/server.log"; exit 1
+}
+cd "$O" || exit 1
+bad=0
+for s in ${*:-request response cookie storage stored session delegate cache cached}; do
+	for w in system ours; do
+		# each in its own home, so that cookies and cache are those of this run ("stored" and "cached" read what the run before them wrote)
+		case $s in stored|cached) ;; *) HOMEDIR=$(mktemp -d "$O/home-$w.XXXXXX"); echo "$HOMEDIR" > home-$w.path ;; esac
+		HOMEDIR=$(cat home-$w.path); mkdir -p "$HOMEDIR/Library/Caches"
+		serve
+		CFFIXED_USER_HOME="$HOMEDIR" ./urltest $w $PORT $s > $s.$w 2> $s.$w.err; echo "exit $?" >> $s.$w
+		kill $SERVER; wait $SERVER 2>/dev/null
+	done
+	n=$(diff $s.system $s.ours | grep -c "^[<>]")
+	echo "$s: $(wc -l < $s.system | tr -d ' ') lines, $n differ"
+	[ "$n" = 0 ] || bad=1
+done
+# the files of one read by the other: cookies ("stored") and cache ("cached")
+for p in "system ours" "ours system"; do
+	set -- $p
+	for s in stored cached; do
+		first=storage; [ $s = cached ] && first=cache
+		[ -f home-$1.path ] && [ -f $first.$1 ] || continue
+		HOMEDIR=$(mktemp -d "$O/home-x.XXXXXX"); mkdir -p "$HOMEDIR/Library/Caches"
+		serve
+		CFFIXED_USER_HOME="$HOMEDIR" ./urltest $1 $PORT $first > /dev/null 2>&1
+		CFFIXED_USER_HOME="$HOMEDIR" ./urltest $2 $PORT $s > $s.$1-$2 2>&1; echo "exit $?" >> $s.$1-$2
+		kill $SERVER; wait $SERVER 2>/dev/null
+		n=$(diff $s.system $s.$1-$2 | grep -c "^[<>]")
+		echo "$s written by $1, read by $2: $n differ"
+		[ "$n" = 0 ] || bad=1
+	done
+done
+exit $bad
