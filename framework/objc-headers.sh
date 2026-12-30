@@ -3,6 +3,8 @@ H_="$O/objc"; rm -rf "$H_"; mkdir -p "$H_/Foundation"
 for h in NSCachedURLResponse NSHTTPCookie NSHTTPCookieStorage NSHTTPURLResponse NSMutableURLRequest NSURLCache NSURLRequest NSURLResponse; do
 	echo '#import <CFNURLDeclarations.h>' > "$H_/Foundation/$h.h"
 done
+# Foundation.h of the open tree imports the Mac's CoreServices umbrella
+mkdir -p "$H_/CoreServices"; echo '#include <CoreFoundation/CoreFoundation.h>' > "$H_/CoreServices/CoreServices.h"
 # CGFloat and NSComparisonResult of the 64-bit ABI (as Security/build.sh does)
 cp -R "$W/sdk/ravyn" "$H_/ravyn"
 grep -rl "typedef float CGFloat;" "$H_/ravyn" | while read -r f; do sed -i.bak "s/typedef float CGFloat;/typedef double CGFloat;/" "$f"; rm -f "$f.bak"; done
@@ -10,4 +12,4 @@ sed -i.bak "s/typedef enum NSComparisonResult {/typedef enum NSComparisonResult 
 for h in NSCachedURLResponse NSHTTPCookie NSHTTPCookieStorage NSHTTPURLResponse NSMutableURLRequest NSURLCache NSURLRequest NSURLResponse; do
 	cp "$H_/Foundation/$h.h" "$H_/ravyn/Foundation/$h.h"
 done
-OBJCINC="-I$F_/objc-freebsd -isystem $H_/ravyn"
+OBJCINC="-I$F_/objc-freebsd -I$H_ -isystem $H_/ravyn"

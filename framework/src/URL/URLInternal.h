@@ -3,6 +3,9 @@
  * Ours, BSD-2-Clause.  Behaviour and file formats: what macOS 26.7.2 does, compared by framework/test/urltest.m.
  */
 #import <Foundation/Foundation.h>
+#if __has_include(<CFNFoundationAdditions.h>)	/* the build on FreeBSD */
+#import <CFNFoundationAdditions.h>
+#endif
 
 /* the file the process's cookies are kept in, and the folder of its cache: named after the bundle, or the program */
 NSString *CFNProcessName(void);
