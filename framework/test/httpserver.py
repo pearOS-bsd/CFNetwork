@@ -1,7 +1,6 @@
-import socketserver
 #!/usr/bin/env python3
 """The HTTP/1.1 server of urltest.m: python3 -I httpserver.py, prints the port it listens on"""
-import gzip, sys, time, zlib
+import gzip, socketserver, sys, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
