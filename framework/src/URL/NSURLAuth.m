@@ -4,6 +4,30 @@
 #import "URLInternal.h"
 #import <Security/Security.h>
 
+#ifndef CFN_TEST
+NSString *const NSURLAuthenticationMethodClientCertificate = @"NSURLAuthenticationMethodClientCertificate";
+NSString *const NSURLAuthenticationMethodDefault = @"NSURLAuthenticationMethodDefault";
+NSString *const NSURLAuthenticationMethodHTMLForm = @"NSURLAuthenticationMethodHTMLForm";
+NSString *const NSURLAuthenticationMethodHTTPBasic = @"NSURLAuthenticationMethodHTTPBasic";
+NSString *const NSURLAuthenticationMethodHTTPDigest = @"NSURLAuthenticationMethodHTTPDigest";
+NSString *const NSURLAuthenticationMethodNTLM = @"NSURLAuthenticationMethodNTLM";
+NSString *const NSURLAuthenticationMethodNegotiate = @"NSURLAuthenticationMethodNegotiate";
+NSString *const NSURLAuthenticationMethodServerTrust = @"NSURLAuthenticationMethodServerTrust";
+NSString *const NSURLAuthenticationMethodOAuth = @"NSURLAuthenticationMethodOAuth";
+NSString *const NSURLAuthenticationMethodOAuthBearerToken = @"NSURLAuthenticationMethodOAuthBearerToken";
+NSString *const NSURLAuthenticationMethodPrivateAccessToken = @"NSURLAuthenticationMethodPrivateAccessToken";
+NSString *const NSURLAuthenticationMethodXMobileMeAuthToken = @"NSURLAuthenticationMethodXMobileMeAuthToken";
+NSString *const NSURLProtectionSpaceFTP = @"ftp";
+NSString *const NSURLProtectionSpaceFTPProxy = @"ftp";
+NSString *const NSURLProtectionSpaceHTTP = @"http";
+NSString *const NSURLProtectionSpaceHTTPProxy = @"http";
+NSString *const NSURLProtectionSpaceHTTPS = @"https";
+NSString *const NSURLProtectionSpaceHTTPSProxy = @"https";
+NSString *const NSURLProtectionSpaceSOCKSProxy = @"SOCKS";
+NSString *const NSURLCredentialStorageChangedNotification = @"NSURLCredentialStorageChangedNotification";
+NSString *const NSURLCredentialStorageRemoveSynchronizableCredentials = @"NSURLCredentialStorageRemoveSynchronizableCredentials";
+#endif
+
 @interface NSURLProtectionSpace () {
 	NSString *_host, *_protocol, *_realm, *_method, *_proxyType;
 	NSInteger _port;

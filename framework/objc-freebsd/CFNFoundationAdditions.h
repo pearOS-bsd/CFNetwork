@@ -24,6 +24,7 @@ extern NSString *const NSURLErrorDomain, *const NSURLErrorFailingURLErrorKey, *c
 #define NSURLErrorFileDoesNotExist (-1100L)
 #define NSURLErrorSecureConnectionFailed (-1200L)
 #define NSURLErrorServerCertificateUntrusted (-1202L)
+extern NSString *const NSLocalizedRecoverySuggestionErrorKey, *const NSURLErrorFailingURLPeerTrustErrorKey;
 
 @interface NSURLComponents : NSObject
 + (instancetype)componentsWithURL:(NSURL *)url resolvingAgainstBaseURL:(BOOL)resolve;

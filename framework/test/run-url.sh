@@ -40,6 +40,7 @@ serve() {
 }
 # a hung program ends, it does not hang the job
 limit() { perl -e 'alarm shift; exec @ARGV' 180 "$@"; }
+[ -n "${BUILD_ONLY:-}" ] && exit 0
 cd "$O" || exit 1
 # a certificate nobody trusts, for the servers of the tls and proxy sections
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=tls.example -addext "subjectAltName=DNS:tls.example,DNS:proxied.example,IP:127.0.0.1" \

@@ -14,7 +14,7 @@
 #import <Foundation/NSError.h>
 #include <stdint.h>
 
-@class NSInputStream, NSOperationQueue, NSURLCredentialStorage, NSURLSession, NSURLSessionTask;
+@class NSInputStream, NSOperationQueue, NSURLCredentialStorage, NSURLSession, NSURLSessionTask, NSURLProtectionSpace, NSURLCredential, NSURLAuthenticationChallenge;
 
 typedef NSUInteger NSURLRequestCachePolicy;
 enum { NSURLRequestUseProtocolCachePolicy = 0, NSURLRequestReloadIgnoringLocalCacheData = 1, NSURLRequestReturnCacheDataElseLoad = 2, NSURLRequestReturnCacheDataDontLoad = 3,
@@ -142,8 +142,57 @@ extern const float NSURLSessionTaskPriorityDefault, NSURLSessionTaskPriorityLow,
 @interface NSURLSessionDownloadTask : NSURLSessionTask
 @end
 
+#include <Security/Security.h>
+
+typedef NSUInteger NSURLCredentialPersistence;
+enum { NSURLCredentialPersistenceNone = 0, NSURLCredentialPersistenceForSession = 1, NSURLCredentialPersistencePermanent = 2, NSURLCredentialPersistenceSynchronizable = 3 };
+typedef NSInteger NSURLSessionAuthChallengeDisposition;
+enum { NSURLSessionAuthChallengeUseCredential = 0, NSURLSessionAuthChallengePerformDefaultHandling = 1, NSURLSessionAuthChallengeCancelAuthenticationChallenge = 2,
+	NSURLSessionAuthChallengeRejectProtectionSpace = 3 };
+extern NSString *const NSURLAuthenticationMethodClientCertificate, *const NSURLAuthenticationMethodDefault, *const NSURLAuthenticationMethodHTMLForm,
+	*const NSURLAuthenticationMethodHTTPBasic, *const NSURLAuthenticationMethodHTTPDigest, *const NSURLAuthenticationMethodNTLM, *const NSURLAuthenticationMethodNegotiate,
+	*const NSURLAuthenticationMethodServerTrust;
+extern NSString *const NSURLProtectionSpaceFTP, *const NSURLProtectionSpaceFTPProxy, *const NSURLProtectionSpaceHTTP, *const NSURLProtectionSpaceHTTPProxy,
+	*const NSURLProtectionSpaceHTTPS, *const NSURLProtectionSpaceHTTPSProxy, *const NSURLProtectionSpaceSOCKSProxy;
+
+@protocol NSURLAuthenticationChallengeSender <NSObject>
+- (void)useCredential:(NSURLCredential *)credential forAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge;
+- (void)continueWithoutCredentialForAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge;
+- (void)cancelAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge;
+@end
+
+@interface NSURLProtectionSpace : NSObject
+- (instancetype)initWithHost:(NSString *)host port:(NSInteger)port protocol:(NSString *)protocol realm:(NSString *)realm authenticationMethod:(NSString *)method;
+- (NSString *)host;
+- (NSInteger)port;
+- (NSString *)protocol;
+- (NSString *)realm;
+- (NSString *)authenticationMethod;
+- (NSString *)proxyType;
+- (SecTrustRef)serverTrust;
+@end
+
+@interface NSURLCredential : NSObject
++ (NSURLCredential *)credentialForTrust:(SecTrustRef)trust;
+- (NSString *)user;
+- (NSString *)password;
+@end
+
+@interface NSURLAuthenticationChallenge : NSObject
+- (instancetype)initWithProtectionSpace:(NSURLProtectionSpace *)space proposedCredential:(NSURLCredential *)credential previousFailureCount:(NSInteger)count
+	failureResponse:(NSURLResponse *)response error:(NSError *)error sender:(id<NSURLAuthenticationChallengeSender>)sender;
+- (NSURLProtectionSpace *)protectionSpace;
+- (NSURLCredential *)proposedCredential;
+- (NSInteger)previousFailureCount;
+- (NSURLResponse *)failureResponse;
+- (NSError *)error;
+@end
+
 @protocol NSURLSessionDelegate <NSObject>
 @optional
+- (void)URLSession:(NSURLSession *)session didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))handler;
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+	completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))handler;
 - (void)URLSession:(NSURLSession *)session didBecomeInvalidWithError:(NSError *)error;
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
 	completionHandler:(void (^)(NSURLRequest *))handler;
