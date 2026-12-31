@@ -26,15 +26,17 @@ serve() {
 # run IMPLEMENTATION HOME SECTION: the program on the machine under test
 run() {
 	L=; for p in $PORT $TLSPORT $PROXYPORT $SOCKSPORT; do L="$L -R $p:127.0.0.1:$p"; done
-	if [ "$3" = cert ]; then
-		# its two servers
-		for p in $(python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:$PORT/certports').read().decode())"); do L="$L -R $p:127.0.0.1:$p"; done
-	fi
+	# the servers of the cert and h2 sections have ports of their own
+	for q in certports h2port; do
+		for p in $(python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:$PORT/$q').read().decode())"); do
+			[ "$p" = 0 ] || L="$L -R $p:127.0.0.1:$p"
+		done
+	done
 	$SSH_PROG $L $SSH_REST "mkdir -p $R/$2/Library/Caches && cd $R && CFFIXED_USER_HOME=$R/$2 timeout 180 ./urltest $1 $PORT $3 $TLSPORT $PROXYPORT $SOCKSPORT; echo exit \$?" < /dev/null
 }
 SSH_PROG=${SSH%% *}; SSH_REST=${SSH#* }; [ "$SSH_REST" = "$SSH" ] && SSH_REST=
 bad=0; n=0
-for s in ${*:-request response cookie storage stored session delegate cache cached tls proxy auth cert}; do
+for s in ${*:-request response cookie storage stored session delegate cache cached tls proxy auth cert h2}; do
 	for w in system ours; do
 		case $s in stored|cached) ;; *) n=$((n + 1)); eval home_$w=home-$w.$n ;; esac
 		eval h=\$home_$w

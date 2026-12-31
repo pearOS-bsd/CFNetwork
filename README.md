@@ -32,8 +32,8 @@ HTTP/2 (urltest section `h2`, needs the Python package `h2` for the test server)
 (`/usr/lib/libapple_nghttp2.dylib`, from the `thirdparty` repository, as on macOS), one connection for all requests of a session to a server, retried when the
 server did not take the request.  macOS also offers Brotli (`br`); we do not decode it.
 
-Run on pearOS: with our streams the output equals macOS 26.7.2 (URL sections, tls, proxy; only error texts that Foundation formats differ).  The image's
-own CFNetwork fails HTTPS through a proxy there; ours works.  `auth`, `cert` and `h2` have not been run on pearOS yet.
+Run on pearOS (image dv26, with trustd and securityd running): with our streams the output equals macOS 26.7.2 in the sections session, tls, proxy, auth, cert
+and h2; the only differences are error texts that Foundation formats.  The image's own (Apple's) CFNetwork answers differently there in tls, proxy and h2.
 
 Not there: connection reuse for HTTP/1.1, HTTP/3, Brotli, NTLM and Negotiate challenges, credentials kept in the keychain, proxy passwords for SOCKS, background sessions,
 streamed bodies, WebSocket, TLS 1.3 (SecureTransport ends at 1.2).
