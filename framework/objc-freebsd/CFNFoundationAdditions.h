@@ -7,6 +7,7 @@ extern NSString *const NSURLErrorDomain, *const NSURLErrorFailingURLErrorKey, *c
 #define NSURLErrorCannotCreateFile (-3000L)
 #define NSURLErrorUnknown (-1L)
 #define NSURLErrorCancelled (-999L)
+#define NSURLErrorUserCancelledAuthentication (-1012L)
 #define NSURLErrorBadURL (-1000L)
 #define NSURLErrorTimedOut (-1001L)
 #define NSURLErrorUnsupportedURL (-1002L)

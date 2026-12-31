@@ -4,6 +4,7 @@
  * (framework/test/urltest.m, section "connection").  BSD-2-Clause.
  */
 #import "URLInternal.h"
+#import <CFNetwork/CFNetwork.h>
 
 typedef void (^CFNChallengeAnswer)(NSURLSessionAuthChallengeDisposition, NSURLCredential *);
 
