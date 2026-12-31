@@ -68,12 +68,69 @@ class H(BaseHTTPRequestHandler):
         else:
             self.wfile.write(body)
 
+    cid = None
+    nreq = 0
+
+    def connections(self, p, data, text):
+        """which connection a request came over: each answer names it and its turn; /connlog tells what arrived, /connreset starts counting again"""
+        with H.lock:
+            if p == "/connreset":
+                H.generation += 1
+                H.cids = 0
+                H.seen = []
+            if self.cid is None or self.cid[0] != H.generation:
+                H.cids += 0 if p in ("/connlog", "/connreset") else 1
+                self.cid = (H.generation, H.cids)
+                self.nreq = 0
+            self.nreq += 1
+            name = "conn %d turn %d" % (self.cid[1], self.nreq)
+            if p not in ("/connlog", "/connreset"):
+                H.seen.append("%s %s %s" % (name, self.command, p))
+        if p == "/connlog":
+            self.send(200, "\n".join(H.seen).encode(), text + [("Connection", "close")])
+        elif p == "/connreset":
+            self.send(200, b"", text + [("Connection", "close")])
+        elif p.startswith("/conn/wait"):
+            time.sleep(1)
+            self.send(200, name.encode(), text)
+        elif p == "/conn/close":
+            self.send(200, name.encode(), text + [("Connection", "close")])
+            self.close_connection = True
+        elif p == "/conn/10":
+            self.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(name), name.encode()))
+        elif p == "/conn/drop":	# closed after the answer, without a word
+            self.send(200, name.encode(), text)
+            self.close_connection = True
+        elif p == "/conn/die":	# a connection used before is closed without an answer
+            if self.nreq > 1:
+                self.close_connection = True
+            else:
+                self.send(200, name.encode(), text)
+        elif p == "/conn/dead":
+            self.close_connection = True
+        elif p == "/conn/chunked":
+            self.send(200, name.encode(), text, chunked=True)
+        elif p.startswith("/conn/status/"):
+            code = int(p[13:])
+            self.send(code, b"" if code in (204, 304) else name.encode(), text)
+        elif p == "/conn/extra":	# more bytes than it says
+            self.send_response_only(200)
+            self.send_header("Content-Length", str(len(name)))
+            self.end_headers()
+            self.wfile.write(name.encode() + b"junk")
+        elif p == "/conn/large":
+            self.send(200, b"x" * 3000000, text)
+        else:
+            self.send(200, name.encode(), text)
+
     def handle_any(self):
         n = int(self.headers.get("Content-Length") or 0)
         data = self.rfile.read(n) if n else b""
         p = self.path
         text = [("Content-Type", "text/plain; charset=utf-8")]
-        if p in CHALLENGES:
+        if p.startswith("/conn"):
+            self.connections(p, data, text)
+        elif p in CHALLENGES:
             self.auth(p, data)
         elif p == "/authlog":
             seen, H.authlog[:] = "\n".join(H.authlog), []
@@ -139,6 +196,9 @@ class H(BaseHTTPRequestHandler):
         else:
             self.send(404, b"nothing here", text)
 
+    lock = threading.Lock()
+    generation = cids = 0
+    seen = []
     hits = 0
     hits2 = 0
     http_port = tls_port = proxy_port = 0
@@ -172,6 +232,61 @@ def tunnel(a, b):
 
 class Proxy(H):
     """absolute URIs are answered here; CONNECT goes to the HTTPS server, whatever the host"""
+
+    cid = None
+    nreq = 0
+
+    def connections(self, p, data, text):
+        """which connection a request came over: each answer names it and its turn; /connlog tells what arrived, /connreset starts counting again"""
+        with H.lock:
+            if p == "/connreset":
+                H.generation += 1
+                H.cids = 0
+                H.seen = []
+            if self.cid is None or self.cid[0] != H.generation:
+                H.cids += 0 if p in ("/connlog", "/connreset") else 1
+                self.cid = (H.generation, H.cids)
+                self.nreq = 0
+            self.nreq += 1
+            name = "conn %d turn %d" % (self.cid[1], self.nreq)
+            if p not in ("/connlog", "/connreset"):
+                H.seen.append("%s %s %s" % (name, self.command, p))
+        if p == "/connlog":
+            self.send(200, "\n".join(H.seen).encode(), text + [("Connection", "close")])
+        elif p == "/connreset":
+            self.send(200, b"", text + [("Connection", "close")])
+        elif p.startswith("/conn/wait"):
+            time.sleep(1)
+            self.send(200, name.encode(), text)
+        elif p == "/conn/close":
+            self.send(200, name.encode(), text + [("Connection", "close")])
+            self.close_connection = True
+        elif p == "/conn/10":
+            self.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(name), name.encode()))
+        elif p == "/conn/drop":	# closed after the answer, without a word
+            self.send(200, name.encode(), text)
+            self.close_connection = True
+        elif p == "/conn/die":	# a connection used before is closed without an answer
+            if self.nreq > 1:
+                self.close_connection = True
+            else:
+                self.send(200, name.encode(), text)
+        elif p == "/conn/dead":
+            self.close_connection = True
+        elif p == "/conn/chunked":
+            self.send(200, name.encode(), text, chunked=True)
+        elif p.startswith("/conn/status/"):
+            code = int(p[13:])
+            self.send(code, b"" if code in (204, 304) else name.encode(), text)
+        elif p == "/conn/extra":	# more bytes than it says
+            self.send_response_only(200)
+            self.send_header("Content-Length", str(len(name)))
+            self.end_headers()
+            self.wfile.write(name.encode() + b"junk")
+        elif p == "/conn/large":
+            self.send(200, b"x" * 3000000, text)
+        else:
+            self.send(200, name.encode(), text)
 
     def handle_any(self):
         n = int(self.headers.get("Content-Length") or 0)

@@ -1461,6 +1461,143 @@ static void local(void)
 	[fm removeItemAtPath:localRoot error:NULL];
 }
 
+/* ---- HTTP/1.1: which requests share a connection.  The server names the connection and the request's turn on it. ---- */
+static void one(NSURLSession *s, NSString *url, NSString *method)
+{
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	NSMutableURLRequest *q = [C(@"NSMutableURLRequest") requestWithURL:U(url)];
+	q.HTTPMethod = method;
+	if ([method isEqual:@"POST"]) q.HTTPBody = [@"body" dataUsingEncoding:NSUTF8StringEncoding];
+	q.timeoutInterval = 8;
+	__block NSString *line;
+	[[s dataTaskWithRequest:q completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+		line = e ? [NSString stringWithFormat:@"error %@ %ld", e.domain, (long)e.code]
+			: [NSString stringWithFormat:@"%ld %@", (long)((NSHTTPURLResponse *)r).statusCode, d.length > 100 ? @"long" : [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]];
+		dispatch_semaphore_signal(done);
+	}] resume];
+	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+	P(@"%@ %@ -> %@", method, url.lastPathComponent, line);
+	[NSThread sleepForTimeInterval:0.2];
+}
+
+static void arrived(NSString *title)
+{
+	NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration]];
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	[[s dataTaskWithURL:U(@"/connlog") completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+		P(@"-- arrived (%@):\n%@", title, [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]);
+		dispatch_semaphore_signal(done);
+	}] resume];
+	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+}
+
+static NSURLSession *fresh_(NSInteger perHost)
+{
+	NSURLSession *s = [C(@"NSURLSession") sharedSession];
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	[[s dataTaskWithURL:U(@"/connreset") completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) { dispatch_semaphore_signal(done); }] resume];
+	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+	NSURLSessionConfiguration *c = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+	if (perHost) c.HTTPMaximumConnectionsPerHost = perHost;
+	return [C(@"NSURLSession") sessionWithConfiguration:c];
+}
+
+@interface Trusting : NSObject <NSURLSessionDelegate>
+@end
+@implementation Trusting
+- (void)URLSession:(NSURLSession *)s didReceiveChallenge:(NSURLAuthenticationChallenge *)ch completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))h
+{
+	P(@"challenge %@", ch.protectionSpace.authenticationMethod);
+	h(NSURLSessionAuthChallengeUseCredential, [C(@"NSURLCredential") credentialForTrust:ch.protectionSpace.serverTrust]);
+}
+@end
+
+static void reuse(void)
+{
+	NSURLSession *s = fresh_(0);
+	for (NSString *p in @[@"/conn/a", @"/conn/b", @"/conn/chunked", @"/conn/status/204", @"/conn/status/304", @"/conn/status/404", @"/conn/status/500", @"/conn/c"])
+		one(s, p, @"GET");
+	one(s, @"/conn/d", @"HEAD");
+	one(s, @"/conn/e", @"POST");
+	one(s, @"/conn/f", @"GET");
+	arrived(@"one after another");
+
+	s = fresh_(0);
+	for (NSString *p in @[@"/conn/a", @"/conn/close", @"/conn/b", @"/conn/10", @"/conn/c"])
+		one(s, p, @"GET");
+	arrived(@"closed by the answer");
+
+	for (NSString *m in @[@"GET", @"POST", @"PUT", @"HEAD", @"DELETE"]) {
+		s = fresh_(0);
+		one(s, @"/conn/drop", @"GET");
+		one(s, @"/conn/after", m);
+		arrived([@"closed while idle, then " stringByAppendingString:m]);
+		s = fresh_(0);
+		one(s, @"/conn/a", @"GET");
+		one(s, @"/conn/die", m);
+		arrived([@"closed on the request, " stringByAppendingString:m]);
+	}
+	s = fresh_(0);
+	one(s, @"/conn/dead", @"GET");
+	arrived(@"never answered");
+
+	s = fresh_(0);
+	NSURLSession *other = [C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration]];
+	one(s, @"/conn/a", @"GET");
+	one(other, @"/conn/b", @"GET");
+	one(s, @"/conn/c", @"GET");
+	one([C(@"NSURLSession") sharedSession], @"/conn/d", @"GET");
+	one([C(@"NSURLSession") sharedSession], @"/conn/e", @"GET");
+	arrived(@"sessions");
+
+	for (NSNumber *n in @[@0, @2, @1]) {
+		s = fresh_(n.integerValue);
+		dispatch_group_t g = dispatch_group_create();
+		for (int i = 0; i < 9; i++) {
+			dispatch_group_enter(g);
+			[[s dataTaskWithURL:U([NSString stringWithFormat:@"/conn/wait%d", i]) completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) { dispatch_group_leave(g); }] resume];
+			[NSThread sleepForTimeInterval:0.02];
+		}
+		dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+		/* which turn each connection had, not which request it was */
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		NSURLSession *look = [C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration]];
+		[[look dataTaskWithURL:U(@"/connlog") completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+			NSMutableArray *lines = [NSMutableArray array];
+			for (NSString *l in [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"])
+				[lines addObject:[[[l componentsSeparatedByString:@" "] subarrayWithRange:NSMakeRange(0, 4)] componentsJoinedByString:@" "]];
+			[lines sortUsingSelector:@selector(compare:)];
+			P(@"-- nine at once, %@ a host:\n%@", n, [lines componentsJoinedByString:@"\n"]);
+			dispatch_semaphore_signal(done);
+		}] resume];
+		dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+	}
+
+	/* a download broken off is not a connection to use again */
+	s = fresh_(0);
+	NSURLSessionDataTask *t = [s dataTaskWithURL:U(@"/conn/wait") completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {}];
+	[t resume];
+	[NSThread sleepForTimeInterval:0.3];
+	[t cancel];
+	one(s, @"/conn/a", @"GET");
+	arrived(@"after a cancelled task");
+
+	s = fresh_(0);
+	one(s, @"/conn/a", @"GET");
+	[s finishTasksAndInvalidate];
+	s = [C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration]];
+	one(s, @"/conn/b", @"GET");
+	arrived(@"invalidated");
+
+	fresh_(0);
+	s = [C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration] delegate:[Trusting new] delegateQueue:nil];
+	for (int i = 0; i < 3; i++)
+		one(s, [NSString stringWithFormat:@"https://127.0.0.1:%d/conn/tls", tlsPort], @"GET");
+	for (int i = 0; i < 2; i++)
+		one(s, @"/conn/plain", @"GET");
+	arrived(@"TLS and plain");
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -1470,7 +1607,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

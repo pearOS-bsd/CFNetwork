@@ -20,6 +20,26 @@ const float NSURLSessionTaskPriorityDefault = 0.5, NSURLSessionTaskPriorityLow =
 - (instancetype)_initCFNFile:(NSString *)file;
 @end
 
+/* an HTTP/1.1 connection waiting for the next request to its server */
+@interface CFNIdle : NSObject {
+@public
+	CFReadStreamRef in;
+	CFWriteStreamRef out;
+	CFAbsoluteTime since;
+}
+@end
+@implementation CFNIdle
+- (void)dealloc
+{
+	if (in) {
+		CFReadStreamClose(in);
+		CFWriteStreamClose(out);
+		CFRelease(in);
+		CFRelease(out);
+	}
+}
+@end
+
 /* ---- the configuration ---- */
 
 @interface NSURLSessionConfiguration () {
@@ -149,6 +169,8 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	NSMutableArray *_known;	/* CFNKnown */
 	NSMutableDictionary *_clients;	/* "host:port" -> the certificates sent to it, or NSNull: none, as answered */
 	NSMutableDictionary *_two;	/* "host:port" and the proxy -> CFNH2, the HTTP/2 connections */
+	NSMutableDictionary *_idle;	/* server and proxy -> CFNIdle, the HTTP/1.1 connections kept open */
+	NSMutableDictionary *_slots;	/* server and proxy -> semaphore: how many requests are there at once */
 }
 @end
 
@@ -178,6 +200,7 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	NSString *_declined;	/* the server of this connection asked for a certificate and got none */
 	int _clientAsked;	/* without a certificate, on connections that failed */
 	int _twoTries;		/* HTTP/2 connections that refused the request */
+	int _lost;		/* connections closed without an answer to this request */
 }
 @end
 
@@ -729,7 +752,7 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 	CFNH2Stream *stream = [connection open:twoHeaders([self _cfnHead:q body:body proxy:NO], q.URL) body:body];
 	if (!stream)
 		return ++_twoTries < 9 ? CFN_AGAIN : NSURLErrorNetworkConnectionLost;
-	Connection c = { .timeout = q.timeoutInterval, .last = CFAbsoluteTimeGetCurrent() };
+	Connection c = { .timeout = q.timeoutInterval };
 	NSUInteger sent = 0, got = 0;
 	BOOL alive = YES;
 	while (!stream->done && alive) {
@@ -802,16 +825,33 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 		if (open.usable)
 			return [self _cfnTwo:open reused:YES request:q body:body response:response data:result wire:wire];
 	}
-	Connection c = { .timeout = q.timeoutInterval, .last = CFAbsoluteTimeGetCurrent() };
+	Connection c = { .timeout = q.timeoutInterval };
+	NSString *key = [NSString stringWithFormat:@"%@://%@:%u %@:%@", scheme, host.lowercaseString, (unsigned)port, proxyHost, proxyPort];
+	dispatch_semaphore_t slot = [self _cfnSlot:key];
+	if (!slot)
+		return NSURLErrorCancelled;
+	BOOL reused = NO, keep = NO, nothing = YES;	/* nothing: no byte of an answer yet */
+	NSInteger error = 0;
+	c.last = CFAbsoluteTimeGetCurrent();
 	/* a request without a time-out of its own takes the session's */
 	if (c.timeout == 60)
 		c.timeout = _session->_configuration->_requestTimeout;
+	CFNIdle *idle = [self _cfnTake:key];
+	if (idle) {
+		c.in = idle->in;
+		c.out = idle->out;
+		idle->in = NULL;
+		c.connected = reused = YES;
+		goto send;
+	}
 	if (absolute)
 		streamsTo(proxyHost, proxyPort.unsignedIntValue, &c.in, &c.out);
 	else
 		streamsTo(host, port, &c.in, &c.out);
-	if (!c.in || !c.out)
+	if (!c.in || !c.out) {
+		dispatch_semaphore_signal(slot);
 		return NSURLErrorCannotConnectToHost;
+	}
 	CFReadStreamSetProperty(c.in, kCFStreamPropertyShouldCloseNativeSocket, kCFBooleanTrue);
 	if (socks) {
 		NSDictionary *d = @{(__bridge id)kCFStreamPropertySOCKSProxyHost: proxyHost, (__bridge id)kCFStreamPropertySOCKSProxyPort: proxyPort};
@@ -842,7 +882,6 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 			CFRelease(context);
 		}
 	}
-	NSInteger error = 0;
 	if (!CFReadStreamOpen(c.in) || !CFWriteStreamOpen(c.out)) {
 		error = [self _cfnStreamCode:CFReadStreamGetError(c.in) connected:NO];
 		goto out;
@@ -894,6 +933,7 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 			goto out;
 		}
 	}
+send:
 	{
 		NSData *head = [self _cfnHead:q body:body proxy:absolute];
 		if ((error = [self _cfnSend:&c bytes:head.bytes length:head.length]))
@@ -916,8 +956,12 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 				}
 				if ((error = [self _cfnReceive:&c into:in end:&end]))
 					goto out;
+				if (in.length)
+					nothing = NO;
 				continue;
 			}
+			nothing = NO;
+			BOOL old = in.length >= 8 && !memcmp(in.bytes, "HTTP/1.0", 8);
 			headers = [NSMutableDictionary dictionary];
 			[_offered removeAllObjects];
 			status = parseHead([[NSString alloc] initWithData:[in subdataWithRange:NSMakeRange(0, r.location)] encoding:NSISOLatin1StringEncoding], headers, _offered, _proxyOffered);
@@ -926,14 +970,18 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 				error = NSURLErrorBadServerResponse;
 				goto out;
 			}
-			if (status >= 200)	/* 100 Continue and the like are not the answer */
+			if (status >= 200) {	/* 100 Continue and the like are not the answer */
+				NSString *connection = CFNHeaderValue(headers, @"Connection").lowercaseString;
+				keep = old ? [connection containsString:@"keep-alive"] : ![connection containsString:@"close"];
 				break;
+			}
 		}
 
 		NSMutableData *raw = [NSMutableData data];
 		BOOL none = [q.HTTPMethod.uppercaseString isEqual:@"HEAD"] || status == 204 || status == 304;
 		NSString *length = CFNHeaderValue(headers, @"Content-Length");
 		if (none) {
+			keep = keep && !in.length;
 		} else if ([CFNHeaderValue(headers, @"Transfer-Encoding").lowercaseString containsString:@"chunked"]) {
 			for (;;) {
 				NSRange nl = [in rangeOfData:[NSData dataWithBytes:"\r\n" length:2] options:0 range:NSMakeRange(0, in.length)];
@@ -945,8 +993,16 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 						error = NSURLErrorBadServerResponse;
 						goto out;
 					}
-					if (n == 0)
+					if (n == 0) {
+						/* the trailer ends with an empty line */
+						[in replaceBytesInRange:NSMakeRange(0, nl.location) withBytes:NULL length:0];
+						NSRange last;
+						while ((last = [in rangeOfData:mark options:0 range:NSMakeRange(0, in.length)]).location == NSNotFound && !end)
+							if ((error = [self _cfnReceive:&c into:in end:&end]))
+								goto out;
+						keep = keep && last.location != NSNotFound && NSMaxRange(last) == in.length;
 						break;
+					}
 					if (in.length >= NSMaxRange(nl) + n + 2) {
 						[raw appendData:[in subdataWithRange:NSMakeRange(NSMaxRange(nl), n)]];
 						[in replaceBytesInRange:NSMakeRange(0, NSMaxRange(nl) + n + 2) withBytes:NULL length:0];
@@ -971,12 +1027,17 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 				error = NSURLErrorNetworkConnectionLost;
 				goto out;
 			}
+			keep = keep && length && in.length == want;
 			[raw appendData:length ? [in subdataWithRange:NSMakeRange(0, (NSUInteger)want)] : in];
 		}
 
 		error = [self _cfnAnswer:url status:status headers:headers body:raw response:response data:result wire:wire];
 	}
 out:
+	/* closed without an answer: a request that may be repeated is, on another connection, twice at most; one that may not is, only if it was never taken */
+	if (nothing && !_cancelled && (reused || c.connected) && (error == NSURLErrorNetworkConnectionLost || (reused && error == NSURLErrorCannotConnectToHost))
+			&& ([q.HTTPMethod isEqual:@"GET"] || [q.HTTPMethod isEqual:@"HEAD"]) && ++_lost < 3)
+		error = CFN_AGAIN;
 	/* a tunnel the proxy wants a password for */
 	if (tls && error && proxy && !socks && !c.connected) {
 		CFHTTPMessageRef answer = (CFHTTPMessageRef)CFReadStreamCopyProperty(c.in, kCFStreamPropertyCONNECTResponse);
@@ -1009,12 +1070,15 @@ out:
 		NSURLSession *session = _session;
 		@synchronized (session) { session->_clients[_declined] = [NSNull null]; }
 	}
-	if (c.in) {
+	if (c.in && keep && !error)
+		[self _cfnKeep:c.in write:c.out for:key];
+	else if (c.in) {
 		CFReadStreamClose(c.in);
 		CFWriteStreamClose(c.out);
 		CFRelease(c.in);
 		CFRelease(c.out);
 	}
+	dispatch_semaphore_signal(slot);
 	return error;
 }
 
@@ -1274,6 +1338,57 @@ static BOOL storable(NSHTTPURLResponse *r)
 	return CFNHeaderValue(h, @"Cache-Control") || CFNHeaderValue(h, @"Expires") || CFNHeaderValue(h, @"Last-Modified") || CFNHeaderValue(h, @"ETag");
 }
 
+/* ---- connections kept open ---- */
+
+/* one of the session's requests to a server, at most HTTPMaximumConnectionsPerHost at once */
+- (dispatch_semaphore_t)_cfnSlot:(NSString *)key
+{
+	NSURLSession *session = _session;
+	dispatch_semaphore_t slot;
+	@synchronized (session) {
+		slot = session->_slots[key];
+		if (!slot)
+			session->_slots[key] = slot = dispatch_semaphore_create(MAX(session->_configuration->_perHost, 1));
+	}
+	while (dispatch_semaphore_wait(slot, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 50)))
+		if (_cancelled)
+			return nil;
+	return slot;
+}
+
+/* the connection used last that the server has not closed meanwhile: bytes or an end to read say it has */
+- (CFNIdle *)_cfnTake:(NSString *)key
+{
+	NSURLSession *session = _session;
+	for (;;) {
+		CFNIdle *idle;
+		@synchronized (session) {
+			NSMutableArray *a = session->_idle[key];
+			idle = a.lastObject;
+			if (idle)
+				[a removeLastObject];
+		}
+		if (!idle || (CFAbsoluteTimeGetCurrent() - idle->since < 60 && CFReadStreamGetStatus(idle->in) == kCFStreamStatusOpen && !CFReadStreamHasBytesAvailable(idle->in)
+				&& CFWriteStreamGetStatus(idle->out) == kCFStreamStatusOpen))
+			return idle;
+	}
+}
+
+- (void)_cfnKeep:(CFReadStreamRef)in write:(CFWriteStreamRef)out for:(NSString *)key
+{
+	CFNIdle *idle = [CFNIdle new];
+	idle->in = in;
+	idle->out = out;
+	idle->since = CFAbsoluteTimeGetCurrent();
+	NSURLSession *session = _session;
+	@synchronized (session) {
+		NSMutableArray *a = session->_idle[key];
+		if (!a)
+			session->_idle[key] = a = [NSMutableArray array];
+		[a addObject:idle];
+	}
+}
+
 /* ---- protocol classes ---- */
 
 /* the class that loads the request; _NSURLHTTPProtocol: the exchange below.  HTTP needs not be in the list. */
@@ -1421,6 +1536,8 @@ static BOOL storable(NSHTTPURLResponse *r)
 		} else {
 		if (fresh_ && !givenAuthorization)
 			_authorization = [self _cfnKnownFor:q];
+		if (fresh_)
+			_lost = 0;
 		fresh_ = NO;
 		code = [self _cfnExchange:q body:body response:&response data:&data wire:&wire];
 		if (code == CFN_AGAIN) {
@@ -1641,6 +1758,8 @@ static NSURLSession *sharedSession;
 		_known = [NSMutableArray array];
 		_clients = [NSMutableDictionary dictionary];
 		_two = [NSMutableDictionary dictionary];
+		_idle = [NSMutableDictionary dictionary];
+		_slots = [NSMutableDictionary dictionary];
 	}
 	return self;
 }
@@ -1711,11 +1830,15 @@ static NSURLSession *sharedSession;
 }
 - (void)_cfnInvalid
 {
+	@synchronized (self) { [_idle removeAllObjects]; }
 	id delegate = _delegate;
 	if (!delegate)
 		return;
 	[_queue addOperationWithBlock:^{
-		@synchronized (self) { [self->_two removeAllObjects]; }
+		@synchronized (self) {
+			[self->_two removeAllObjects];
+			[self->_idle removeAllObjects];
+		}
 		if ([delegate respondsToSelector:@selector(URLSession:didBecomeInvalidWithError:)])
 			[delegate URLSession:self didBecomeInvalidWithError:nil];
 		self->_delegate = nil;

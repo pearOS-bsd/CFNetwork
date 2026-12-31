@@ -49,7 +49,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=tls.example -addext
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=client -addext extendedKeyUsage=clientAuth -keyout client.key -out client.pem 2>>openssl.log &&
 	openssl pkcs12 -export -inkey client.key -in client.pem -passout pass:pw -out client.p12 2>>openssl.log || { cat openssl.log; exit 1; }
 bad=0
-for s in ${*:-request response cookie storage stored session delegate cache cached tls proxy auth cert h2 connection protocol local}; do
+for s in ${*:-request response cookie storage stored session delegate cache cached tls proxy auth cert h2 connection protocol local reuse}; do
 	for w in system ours; do
 		# each in its own home, so that cookies and cache are those of this run ("stored" and "cached" read what the run before them wrote)
 		case $s in stored|cached) ;; *) HOMEDIR=$(mktemp -d "$O/home-$w.XXXXXX"); echo "$HOMEDIR" > home-$w.path ;; esac
