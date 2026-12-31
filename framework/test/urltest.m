@@ -1598,6 +1598,288 @@ static void reuse(void)
 	arrived(@"TLS and plain");
 }
 
+/* ---- passwords kept in the keychain.  "keychain" leaves items, "keyread" reads them: each also what the other side's run left. ---- */
+#define KHOST @"keychain.test"
+
+static void items(NSString *title, NSString *server)
+{
+	NSDictionary *q = @{(id)kSecClass: (id)kSecClassInternetPassword, (id)kSecAttrServer: server, (id)kSecMatchLimit: (id)kSecMatchLimitAll,
+		(id)kSecReturnAttributes: @YES, (id)kSecAttrSynchronizable: (id)kSecAttrSynchronizableAny};
+	CFTypeRef found = NULL;
+	OSStatus e = SecItemCopyMatching((__bridge CFDictionaryRef)q, &found);
+	NSMutableArray *lines = [NSMutableArray array];
+	for (NSDictionary *d in (__bridge NSArray *)found) {
+		NSMutableArray *a = [NSMutableArray array];
+		for (NSString *k in [d.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+			if ([@[@"cdat", @"mdat", @"sha1", @"UUID", @"persistref"] containsObject:k]) continue;
+			id v = d[k];
+			if ([k isEqual:@"port"] && [server isEqual:@"127.0.0.1"]) v = @"PORT";
+			[a addObject:[NSString stringWithFormat:@"%@=%@", k, v]];
+		}
+		[lines addObject:[a componentsJoinedByString:@" | "]];
+	}
+	[lines sortUsingSelector:@selector(compare:)];
+	P(@"items %@: status %d, %lu\n%@", title, (int)e, (unsigned long)lines.count, [lines componentsJoinedByString:@"\n"]);
+	if (found) CFRelease(found);
+}
+
+static void wipe(NSString *server)
+{
+	NSDictionary *q = @{(id)kSecClass: (id)kSecClassInternetPassword, (id)kSecAttrServer: server, (id)kSecAttrSynchronizable: (id)kSecAttrSynchronizableAny};
+	while (!SecItemDelete((__bridge CFDictionaryRef)q))
+		;
+}
+
+static NSURLProtectionSpace *kspace(NSString *protocol, NSString *realm, NSString *method)
+{
+	return [[C(@"NSURLProtectionSpace") alloc] initWithHost:KHOST port:12345 protocol:protocol realm:realm authenticationMethod:method];
+}
+
+static NSString *who(NSURLCredential *c)
+{
+	return c ? [NSString stringWithFormat:@"%@/%@/%lu has %d", c.user, c.password, (unsigned long)c.persistence, c.hasPassword] : @"(none)";
+}
+
+static void stored2(NSString *title)
+{
+	NSURLCredentialStorage *st = [C(@"NSURLCredentialStorage") sharedCredentialStorage];
+	NSArray *spaces = @[kspace(@"http", @"r1", NSURLAuthenticationMethodHTTPBasic), kspace(@"https", @"r2", NSURLAuthenticationMethodHTTPDigest), kspace(@"http", @"r1", NSURLAuthenticationMethodDefault),
+		kspace(@"http", @"other", NSURLAuthenticationMethodHTTPBasic), kspace(@"http", nil, NSURLAuthenticationMethodDefault),
+		[[C(@"NSURLProtectionSpace") alloc] initWithProxyHost:KHOST port:8080 type:NSURLProtectionSpaceHTTPProxy realm:@"pr" authenticationMethod:NSURLAuthenticationMethodHTTPBasic],
+		kspace(@"http", @"added", NSURLAuthenticationMethodHTTPBasic)];
+	P(@"-- %@", title);
+	int i = 0;
+	for (NSURLProtectionSpace *sp in spaces) {
+		NSDictionary *d = [st credentialsForProtectionSpace:sp];
+		NSMutableArray *a = [NSMutableArray array];
+		for (NSString *u in [d.allKeys sortedArrayUsingSelector:@selector(compare:)])
+			[a addObject:who(d[u])];
+		P(@"space %d: %@ default %@", i++, a.count ? [a componentsJoinedByString:@" "] : @"(none)", who([st defaultCredentialForProtectionSpace:sp]));
+	}
+	NSMutableArray *a = [NSMutableArray array];
+	for (NSURLProtectionSpace *sp in st.allCredentials)
+		if ([sp.host isEqual:KHOST])
+			[a addObject:[NSString stringWithFormat:@"%@ %ld %@ %@ %@ %@: %@", sp.host, (long)sp.port, sp.protocol, sp.realm, sp.authenticationMethod, sp.proxyType,
+				[[st.allCredentials[sp] allKeys] componentsJoinedByString:@","]]];
+	[a sortUsingSelector:@selector(compare:)];
+	P(@"all %@", [a componentsJoinedByString:@"; "]);
+}
+
+static void keychain(void)
+{
+	NSURLCredentialStorage *st = [C(@"NSURLCredentialStorage") sharedCredentialStorage];
+	wipe(KHOST);
+	NSURLProtectionSpace *basic = kspace(@"http", @"r1", NSURLAuthenticationMethodHTTPBasic);
+	stored2(@"empty");
+	[st setCredential:[C(@"NSURLCredential") credentialWithUser:@"alice" password:@"one" persistence:NSURLCredentialPersistencePermanent] forProtectionSpace:basic];
+	[NSThread sleepForTimeInterval:0.5];
+	items(@"alice", KHOST);
+	stored2(@"alice");
+	[st setDefaultCredential:[C(@"NSURLCredential") credentialWithUser:@"bob" password:@"two" persistence:NSURLCredentialPersistencePermanent] forProtectionSpace:basic];
+	[st setCredential:[C(@"NSURLCredential") credentialWithUser:@"carol" password:@"three" persistence:NSURLCredentialPersistenceForSession] forProtectionSpace:basic];
+	[st setCredential:[C(@"NSURLCredential") credentialWithUser:@"dave" password:@"four" persistence:NSURLCredentialPersistencePermanent] forProtectionSpace:kspace(@"https", @"r2", NSURLAuthenticationMethodHTTPDigest)];
+	[st setDefaultCredential:[C(@"NSURLCredential") credentialWithUser:@"erin" password:@"five" persistence:NSURLCredentialPersistencePermanent]
+		forProtectionSpace:[[C(@"NSURLProtectionSpace") alloc] initWithProxyHost:KHOST port:8080 type:NSURLProtectionSpaceHTTPProxy realm:@"pr" authenticationMethod:NSURLAuthenticationMethodHTTPBasic]];
+	[NSThread sleepForTimeInterval:0.5];
+	items(@"all", KHOST);
+	stored2(@"all");
+	/* a new password for a user there is */
+	[st setCredential:[C(@"NSURLCredential") credentialWithUser:@"alice" password:@"new" persistence:NSURLCredentialPersistencePermanent] forProtectionSpace:basic];
+	[NSThread sleepForTimeInterval:0.5];
+	items(@"changed", KHOST);
+}
+
+static void keyread(void)
+{
+	NSURLCredentialStorage *st = [C(@"NSURLCredentialStorage") sharedCredentialStorage];
+	NSURLProtectionSpace *basic = kspace(@"http", @"r1", NSURLAuthenticationMethodHTTPBasic);
+	stored2(@"another process");
+	/* an item a program made itself */
+	NSDictionary *add = @{(id)kSecClass: (id)kSecClassInternetPassword, (id)kSecAttrServer: KHOST, (id)kSecAttrPort: @12345, (id)kSecAttrProtocol: (id)kSecAttrProtocolHTTP,
+		(id)kSecAttrAuthenticationType: (id)kSecAttrAuthenticationTypeHTTPBasic, (id)kSecAttrSecurityDomain: @"added", (id)kSecAttrAccount: @"frank",
+		(id)kSecValueData: [@"six" dataUsingEncoding:NSUTF8StringEncoding]};
+	P(@"add %d", (int)SecItemAdd((__bridge CFDictionaryRef)add, NULL));
+	stored2(@"added");
+	NSDictionary *d = [st credentialsForProtectionSpace:basic];
+	if (d[@"alice"]) [st removeCredential:d[@"alice"] forProtectionSpace:basic];
+	[NSThread sleepForTimeInterval:0.5];
+	items(@"alice removed", KHOST);
+	stored2(@"alice removed");
+	for (NSURLProtectionSpace *sp in st.allCredentials)
+		if ([sp.host isEqual:KHOST])
+			for (NSURLCredential *c in [st.allCredentials[sp] allValues])
+				[st removeCredential:c forProtectionSpace:sp];
+	[NSThread sleepForTimeInterval:0.5];
+	items(@"all removed", KHOST);
+	wipe(KHOST);
+
+	/* a password a delegate has kept permanently, and the next session */
+	wipe(@"127.0.0.1");
+	Asked *a = [Asked new];
+	a.done = dispatch_semaphore_create(0);
+	a.answers = @[@"alice:secret:2"];
+	NSURLSessionConfiguration *c = [C(@"NSURLSessionConfiguration") defaultSessionConfiguration];
+	c.URLCache = nil;
+	get([C(@"NSURLSession") sessionWithConfiguration:c delegate:a delegateQueue:nil], a, @"/basic");
+	[NSThread sleepForTimeInterval:0.5];
+	items(@"from a challenge", @"127.0.0.1");
+	a.answers = @[];
+	a.next = 0;
+	get([C(@"NSURLSession") sessionWithConfiguration:c delegate:a delegateQueue:nil], a, @"/basic");
+	wipe(@"127.0.0.1");
+}
+
+/* ---- NSURLDownload ---- */
+@interface Down : NSObject
+@property (strong) NSString *directory, *destination, *how;
+@property BOOL over, overwrite, refuse;
+@property long long got;
+@property (strong) NSURLDownload *download;
+@end
+@implementation Down
+- (NSString *)clean:(NSString *)s { return [s stringByReplacingOccurrencesOfString:self.directory withString:@"DIR"]; }
+- (void)downloadDidBegin:(NSURLDownload *)d { P(@"didBegin main %d", NSThread.isMainThread); }
+- (NSURLRequest *)download:(NSURLDownload *)d willSendRequest:(NSURLRequest *)q redirectResponse:(NSURLResponse *)r
+{
+	P(@"willSendRequest %@ after %ld", q.URL.path, (long)((NSHTTPURLResponse *)r).statusCode);
+	return self.refuse && r ? nil : q;
+}
+- (void)download:(NSURLDownload *)d didReceiveResponse:(NSURLResponse *)r
+{
+	P(@"didReceiveResponse %@ %lld %@ %@", r.URL.isFileURL ? r.URL.lastPathComponent : r.URL.path, r.expectedContentLength, r.MIMEType, r.suggestedFilename);
+}
+- (BOOL)download:(NSURLDownload *)d shouldDecodeSourceDataOfMIMEType:(NSString *)t { P(@"shouldDecode %@", t); return YES; }
+- (void)download:(NSURLDownload *)d decideDestinationWithSuggestedFilename:(NSString *)n
+{
+	P(@"decideDestination %@", n);
+	if ([self.how isEqual:@"never"]) return;
+	self.destination = [self.directory stringByAppendingPathComponent:n];
+	[d setDestination:self.destination allowOverwrite:self.overwrite];
+}
+- (void)download:(NSURLDownload *)d didCreateDestination:(NSString *)path { P(@"didCreateDestination %@", [self clean:path]); self.destination = path; }
+- (void)download:(NSURLDownload *)d didReceiveDataOfLength:(NSUInteger)n
+{
+	if (!self.got) P(@"didReceiveData %d", n > 0);
+	self.got += n;
+}
+- (void)downloadDidFinish:(NSURLDownload *)d
+{
+	P(@"didFinish received %lld file %lu request %@", self.got, (unsigned long)[NSData dataWithContentsOfFile:self.destination].length, d.request.URL.lastPathComponent);
+	self.over = YES;
+}
+- (void)download:(NSURLDownload *)d didFailWithError:(NSError *)e
+{
+	P(@"didFailWithError %@ %ld keys %@", e.domain, (long)e.code, [[e.userInfo.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@" "]);
+	self.over = YES;
+}
+@end
+
+static Down *downloaded(NSString *title, NSString *dir, NSString *url, NSString *how, BOOL overwrite, BOOL refuse)
+{
+	Down *d = [Down new];
+	d.directory = dir;
+	d.how = how;
+	d.overwrite = overwrite;
+	d.refuse = refuse;
+	P(@"== %@", title);
+	d.download = [[C(@"NSURLDownload") alloc] initWithRequest:[C(@"NSURLRequest") requestWithURL:U(url)] delegate:d];
+	P(@"made deletes %d resume %lu", d.download.deletesFileUponFailure, (unsigned long)d.download.resumeData.length);
+	NSDate *until = [NSDate dateWithTimeIntervalSinceNow:[how isEqual:@"cancel"] || [how isEqual:@"keep"] ? 1.5 : 10];
+	while (!d.over && until.timeIntervalSinceNow > 0)
+		[[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+	if ([how isEqual:@"cancel"] || [how isEqual:@"keep"]) {
+		if ([how isEqual:@"keep"]) [d.download setDeletesFileUponFailure:NO];
+		[d.download cancel];
+		[NSThread sleepForTimeInterval:0.5];
+		P(@"cancelled: file %d over %d resume %d", [NSFileManager.defaultManager fileExistsAtPath:d.destination ?: @"/nonexistent"], d.over, d.download.resumeData.length > 0);
+	}
+	return d;
+}
+
+static void download(void)
+{
+	NSString *dir = [[NSTemporaryDirectory() stringByAppendingPathComponent:@"urltest-download"] stringByResolvingSymlinksInPath];
+	[NSFileManager.defaultManager removeItemAtPath:dir error:NULL];
+	[NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+	downloaded(@"large", dir, @"/large", @"", NO, NO);
+	downloaded(@"the same name again", dir, @"/large", @"", NO, NO);
+	downloaded(@"overwrite", dir, @"/large", @"", YES, NO);
+	downloaded(@"redirect", dir, @"/redirect", @"", NO, NO);
+	downloaded(@"redirect refused", dir, @"/redirect", @"", NO, YES);
+	downloaded(@"gzip", dir, @"/gzip", @"", NO, NO);
+	downloaded(@"404", dir, @"/status/404", @"", NO, NO);
+	downloaded(@"no server", dir, @"http://127.0.0.1:1/x", @"", NO, NO);
+	downloaded(@"data", dir, @"data:text/plain,abc", @"", NO, NO);
+	downloaded(@"password wanted", dir, @"/basic", @"", NO, NO);
+	downloaded(@"no destination", dir, @"/hello", @"never", NO, NO);
+	downloaded(@"cancel while waiting", dir, @"/slow", @"cancel", NO, NO);
+	downloaded(@"cut off", dir, @"/cut", @"", NO, NO);
+	downloaded(@"cancel in the middle", dir, @"/half", @"cancel", NO, NO);
+	downloaded(@"cancel, file kept", dir, @"/half", @"keep", NO, NO);
+	NSArray *left = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:NULL] sortedArrayUsingSelector:@selector(compare:)];
+	P(@"left: %@", [left componentsJoinedByString:@", "]);
+	for (NSString *m in @[@"text/html", @"application/gzip", @"application/x-gzip", @"application/macbinary", @"application/mac-binhex40"])
+		P(@"can resume decoded %@ %d", m, [C(@"NSURLDownload") canResumeDownloadDecodedWithEncodingMIMEType:m]);
+	[NSFileManager.defaultManager removeItemAtPath:dir error:NULL];
+}
+
+/* ---- the body as it arrives ---- */
+@interface Streamed : NSObject <NSURLSessionDataDelegate, NSURLSessionDownloadDelegate>
+@property (strong) dispatch_semaphore_t done;
+@property BOOL over;
+@property int responses;
+@end
+@implementation Streamed
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveResponse:(NSURLResponse *)r completionHandler:(void (^)(NSURLSessionResponseDisposition))h
+{
+	P(@"response %ld %lld over %d received %lld", (long)((NSHTTPURLResponse *)r).statusCode, r.expectedContentLength, self.over, t.countOfBytesReceived);
+	h(NSURLSessionResponseAllow);
+}
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveData:(NSData *)d
+{
+	P(@"data %lu state %ld received %d", (unsigned long)d.length, (long)t.state, t.countOfBytesReceived > 0);
+}
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e
+{
+	self.over = YES;
+	P(@"complete %ld received %lld expected %lld", (long)e.code, t.countOfBytesReceived, t.countOfBytesExpectedToReceive);
+	dispatch_semaphore_signal(self.done);
+}
+- (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)t didWriteData:(int64_t)n totalBytesWritten:(int64_t)all totalBytesExpectedToWrite:(int64_t)e
+{
+	P(@"wrote %lld of %lld, %lld", n, e, all);
+}
+- (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)t didFinishDownloadingToURL:(NSURL *)u
+{
+	P(@"finished %lu bytes", (unsigned long)[NSData dataWithContentsOfURL:u].length);
+}
+@end
+
+static void stream(void)
+{
+	Streamed *d = [Streamed new];
+	d.done = dispatch_semaphore_create(0);
+	NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration] delegate:d delegateQueue:nil];
+	for (NSString *p in @[@"/trickle", @"/trickle-gzip", @"/trickle-length"]) {
+		for (int download = 0; download < 2; download++) {
+			d.over = NO;
+			P(@"== %@ %@", download ? @"download" : @"data", p);
+			[download ? (NSURLSessionTask *)[s downloadTaskWithURL:U(p)] : [s dataTaskWithURL:U(p)] resume];
+			dispatch_semaphore_wait(d.done, DISPATCH_TIME_FOREVER);
+		}
+		P(@"== handler %@", p);
+		fetch([C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration]], [C(@"NSURLRequest") requestWithURL:U(p)]);
+	}
+	P(@"== cancelled while the body comes");
+	d.over = NO;
+	NSURLSessionDataTask *t = [s dataTaskWithURL:U(@"/trickle")];
+	[t resume];
+	[NSThread sleepForTimeInterval:1.2];
+	[t cancel];
+	dispatch_semaphore_wait(d.done, DISPATCH_TIME_FOREVER);
+	[s invalidateAndCancel];
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -1607,7 +1889,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

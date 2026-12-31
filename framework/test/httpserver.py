@@ -191,6 +191,38 @@ class H(BaseHTTPRequestHandler):
             self.send(200, H.connect.encode(), text)
         elif p == "/socks":
             self.send(200, H.socks_seen.encode(), text)
+        elif p in ("/cut", "/half"):	# half of what it says, then gone or silent
+            self.send_response_only(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", "200000")
+            self.send_header("ETag", '"e1"')
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            self.wfile.write(b"h" * 100000)
+            self.wfile.flush()
+            if p == "/half":
+                time.sleep(4)
+            self.close_connection = True
+        elif p in ("/trickle", "/trickle-gzip", "/trickle-length"):	# three pieces, a pause between them
+            pieces = [b"first piece of the body " * 40, b"second piece of the body " * 40, b"third piece of the body " * 40]
+            z = zlib.compressobj(wbits=31) if p == "/trickle-gzip" else None
+            self.send_response_only(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            if z:
+                self.send_header("Content-Encoding", "gzip")
+            if p == "/trickle-length":
+                self.send_header("Content-Length", str(sum(map(len, pieces))))
+            else:
+                self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for i, part in enumerate(pieces):
+                if z:
+                    part = z.compress(part) + z.flush(zlib.Z_FINISH if i == 2 else zlib.Z_SYNC_FLUSH)
+                self.wfile.write(part if p == "/trickle-length" else b"%x\r\n%s\r\n" % (len(part), part))
+                self.wfile.flush()
+                time.sleep(0.8)
+            if p != "/trickle-length":
+                self.wfile.write(b"0\r\n\r\n")
         elif p == "/large":
             self.send(200, b"0123456789" * 30000, [("Content-Type", "application/octet-stream"), ("Content-Disposition", 'attachment; filename="big name.bin"')])
         else:

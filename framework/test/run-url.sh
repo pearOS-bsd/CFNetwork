@@ -5,7 +5,7 @@ H="$(cd "$(dirname "$0")" && pwd)"; O="${1:-$H/../out-url}"; mkdir -p "$O"; O="$
 [ $# -ge 1 ] && shift
 R=""
 for c in URLRequest MutableURLRequest URLResponse HTTPURLResponse HTTPCookie HTTPCookieStorage CachedURLResponse URLCache URLSession URLSessionConfiguration \
-	URLSessionTask URLSessionDataTask URLCredential URLProtectionSpace URLAuthenticationChallenge URLCredentialStorage URLProtocol URLSessionUploadTask URLSessionDownloadTask URLConnection; do
+	URLSessionTask URLSessionDataTask URLDownload URLCredential URLProtectionSpace URLAuthenticationChallenge URLCredentialStorage URLProtocol URLSessionUploadTask URLSessionDownloadTask URLConnection; do
 	R="$R -DNS$c=PEAR$c"
 done
 F="-arch x86_64 -mmacosx-version-min=14.0 -fobjc-arc -w -I$H/../../upstream/nghttp2/include"
@@ -49,12 +49,15 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=tls.example -addext
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=client -addext extendedKeyUsage=clientAuth -keyout client.key -out client.pem 2>>openssl.log &&
 	openssl pkcs12 -export -inkey client.key -in client.pem -passout pass:pw -out client.p12 2>>openssl.log || { cat openssl.log; exit 1; }
 bad=0
-for s in ${*:-request response cookie storage stored session delegate cache cached tls proxy auth cert h2 connection protocol local reuse}; do
+for s in ${*:-request response cookie storage stored session delegate cache cached tls proxy auth cert h2 connection protocol local reuse download stream}; do
 	for w in system ours; do
 		# each in its own home, so that cookies and cache are those of this run ("stored" and "cached" read what the run before them wrote)
 		case $s in stored|cached) ;; *) HOMEDIR=$(mktemp -d "$O/home-$w.XXXXXX"); echo "$HOMEDIR" > home-$w.path ;; esac
 		HOMEDIR=$(cat home-$w.path); mkdir -p "$HOMEDIR/Library/Caches"
 		serve
+		# the keychain is the user's own: these sections are run by name only, not in the list above
+		case $s in keychain|keyread) HOMEDIR=$HOME ;; esac
+		[ $s != keyread ] || CFFIXED_USER_HOME="$HOMEDIR" limit ./urltest $w $PORT keychain > /dev/null 2>&1
 		CFFIXED_USER_HOME="$HOMEDIR" limit ./urltest $w $PORT $s $TLSPORT $PROXYPORT $SOCKSPORT > $s.$w 2> $s.$w.err; echo "exit $?" >> $s.$w
 		kill $SERVER; wait $SERVER 2>/dev/null
 	done
@@ -62,6 +65,19 @@ for s in ${*:-request response cookie storage stored session delegate cache cach
 	echo "$s: $(wc -l < $s.system | tr -d ' ') lines, $n differ"
 	[ "$n" = 0 ] || bad=1
 done
+# the passwords one side kept, read by the other
+if [ -f keyread.system ]; then
+	for p in "system ours" "ours system"; do
+		set -- $p
+		serve
+		limit ./urltest $1 $PORT keychain > /dev/null 2>&1
+		limit ./urltest $2 $PORT keyread > keyread.$1-$2 2>&1; echo "exit $?" >> keyread.$1-$2
+		kill $SERVER; wait $SERVER 2>/dev/null
+		n=$(diff keyread.system keyread.$1-$2 | grep -c "^[<>]")
+		echo "keychain written by $1, read by $2: $n differ"
+		[ "$n" = 0 ] || bad=1
+	done
+fi
 # the files of one read by the other: cookies ("stored") and cache ("cached")
 for p in "system ours" "ours system"; do
 	set -- $p

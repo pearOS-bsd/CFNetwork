@@ -201,6 +201,12 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	int _clientAsked;	/* without a certificate, on connections that failed */
 	int _twoTries;		/* HTTP/2 connections that refused the request */
 	int _lost;		/* connections closed without an answer to this request */
+	/* a delegate is given the body as it comes */
+	BOOL _streams, _responded, _given;	/* _given: the program's own Authorization */
+	NSHTTPURLResponse *_early;		/* the response the delegate already has */
+	NSUInteger _taken, _shown;		/* body bytes used up, and given to the delegate */
+	z_stream *_z;
+	BOOL _deflated;
 }
 @end
 
@@ -700,6 +706,103 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 	return r == Z_STREAM_END ? out : nil;
 }
 
+/* ---- the body as it comes ---- */
+
+/* the headers of an answer: when it is the last of the load, a delegate hears of it now and of its body piece by piece */
+- (NSInteger)_cfnHeaders:(NSInteger)status headers:(NSDictionary *)headers request:(NSURLRequest *)q body:(NSData *)body
+{
+	BOOL moved = (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && CFNHeaderValue(headers, @"Location");
+	if (!_streams || _responded || moved || (status == 401 && !_given))
+		return 0;
+	NSURLSession *session = _session;
+	NSURLSessionConfiguration *config = session->_configuration;
+	id delegate = session->_delegate;
+	_early = [[NSHTTPURLResponse alloc] initWithURL:q.URL statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers];
+	NSString *coding = CFNHeaderValue(headers, @"Content-Encoding").lowercaseString;
+	if ([coding isEqual:@"gzip"] || [coding isEqual:@"x-gzip"] || [coding isEqual:@"deflate"]) {
+		_z = calloc(1, sizeof(*_z));
+		inflateInit2(_z, 15 + 32);
+		_deflated = [coding isEqual:@"deflate"];
+		[_early _cfnSetExpectedContentLength:-1];
+	}
+	_responded = YES;
+	_sent = body.length;
+	if (body.length && [delegate respondsToSelector:@selector(URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:)]) {
+		int64_t all = body.length;
+		[session->_queue addOperationWithBlock:^{ [delegate URLSession:session task:self didSendBodyData:all totalBytesSent:all totalBytesExpectedToSend:all]; }];
+	}
+	if (q.HTTPShouldHandleCookies && config->_setCookies && config->_cookies)
+		[config->_cookies setCookies:[NSHTTPCookie cookiesWithResponseHeaderFields:headers forURL:q.URL] forURL:q.URL mainDocumentURL:q.mainDocumentURL ?: q.URL];
+	_response = _early;
+	_expectedReceive = _early.expectedContentLength;
+	if (_kind != KIND_DOWNLOAD && [delegate respondsToSelector:@selector(URLSession:dataTask:didReceiveResponse:completionHandler:)]) {
+		__block NSURLSessionResponseDisposition what = NSURLSessionResponseAllow;
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		NSHTTPURLResponse *early = _early;
+		[session->_queue addOperationWithBlock:^{
+			[delegate URLSession:session dataTask:(NSURLSessionDataTask *)self didReceiveResponse:early completionHandler:^(NSURLSessionResponseDisposition d) {
+				what = d;
+				dispatch_semaphore_signal(done);
+			}];
+		}];
+		dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+		if (what == NSURLSessionResponseCancel) {
+			_cancelled = 1;
+			return NSURLErrorCancelled;
+		}
+	}
+	return 0;
+}
+
+/* raw: the body as far as it has come, as it was sent */
+- (NSInteger)_cfnPiece:(NSData *)raw length:(NSUInteger)length
+{
+	if (!_responded || length <= _taken)
+		return 0;
+	NSData *piece = [raw subdataWithRange:NSMakeRange(_taken, length - _taken)];
+	BOOL first = !_taken;
+	_taken = length;
+	if (_z) {
+		NSMutableData *out = [NSMutableData data];
+		uint8_t buf[32768];
+		_z->next_in = (Bytef *)piece.bytes;
+		_z->avail_in = (uInt)piece.length;
+		int r;
+		do {
+			_z->next_out = buf;
+			_z->avail_out = sizeof(buf);
+			r = inflate(_z, Z_NO_FLUSH);
+			if (r == Z_DATA_ERROR && first && _deflated) {	/* deflate without the zlib header */
+				inflateEnd(_z);
+				inflateInit2(_z, -15);
+				_deflated = NO;
+				_z->next_in = (Bytef *)piece.bytes;
+				_z->avail_in = (uInt)piece.length;
+				continue;
+			}
+			if (r != Z_OK && r != Z_STREAM_END)
+				break;
+			[out appendBytes:buf length:sizeof(buf) - _z->avail_out];
+		} while (r != Z_STREAM_END && (_z->avail_in || !_z->avail_out));
+		if (r != Z_OK && r != Z_STREAM_END && r != Z_BUF_ERROR)
+			return NSURLErrorCannotDecodeContentData;
+		piece = out;
+	}
+	if (!piece.length)
+		return 0;
+	_shown += piece.length;
+	_received = _shown;
+	NSURLSession *session = _session;
+	id delegate = session->_delegate;
+	if (_kind != KIND_DOWNLOAD && [delegate respondsToSelector:@selector(URLSession:dataTask:didReceiveData:)])
+		[self _cfnOnQueue:^{ [delegate URLSession:session dataTask:(NSURLSessionDataTask *)self didReceiveData:piece]; }];
+	else if (_kind == KIND_DOWNLOAD && [delegate respondsToSelector:@selector(URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:)]) {
+		int64_t n = piece.length, all = _shown, expected = _expectedReceive;
+		[self _cfnOnQueue:^{ [delegate URLSession:session downloadTask:(NSURLSessionDownloadTask *)self didWriteData:n totalBytesWritten:all totalBytesExpectedToWrite:expected]; }];
+	}
+	return _cancelled ? NSURLErrorCancelled : 0;
+}
+
 /* the answer of either protocol: undoes the coding and makes the response */
 - (NSInteger)_cfnAnswer:(NSURL *)url status:(NSInteger)status headers:(NSDictionary *)headers body:(NSData *)raw
 	response:(NSHTTPURLResponse **)response data:(NSData **)result wire:(NSUInteger *)wire
@@ -746,6 +849,25 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 }
 
 /* one request on an HTTP/2 connection; CFN_AGAIN to send it on a new one */
+- (NSDictionary *)_cfnTwoFields:(CFNH2Stream *)stream
+{
+	/* the names as CFHTTPMessage spells them, values of one name joined */
+	NSMutableDictionary *joined = [NSMutableDictionary dictionary];
+	for (NSArray *h in stream->headers) {
+		if ([h[0] isEqual:@"www-authenticate"])
+			if (![_offered containsObject:h[1]])
+				[_offered addObject:h[1]];
+		NSString *old = joined[h[0]];
+		joined[h[0]] = old ? [NSString stringWithFormat:@"%@, %@", old, h[1]] : h[1];
+	}
+	CFHTTPMessageRef message = CFHTTPMessageCreateResponse(NULL, 200, NULL, kCFHTTPVersion1_1);
+	for (NSString *name in joined)
+		CFHTTPMessageSetHeaderFieldValue(message, (__bridge CFStringRef)name, (__bridge CFStringRef)joined[name]);
+	NSDictionary *headers = CFBridgingRelease(CFHTTPMessageCopyAllHeaderFields(message));
+	CFRelease(message);
+	return headers;
+}
+
 - (NSInteger)_cfnTwo:(CFNH2 *)connection reused:(BOOL)reused request:(NSURLRequest *)q body:(NSData *)body
 	response:(NSHTTPURLResponse **)response data:(NSData **)result wire:(NSUInteger *)wire
 {
@@ -757,6 +879,16 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 	BOOL alive = YES;
 	while (!stream->done && alive) {
 		alive = [connection work];
+		if (stream->answered) {
+			NSInteger e = _responded ? 0 : [self _cfnHeaders:stream->status headers:[self _cfnTwoFields:stream] request:q body:body];
+			if (!e && (e = [self _cfnPiece:stream->body length:stream->body.length]) == 0)
+				c.last = got != stream->body.length ? CFAbsoluteTimeGetCurrent() : c.last;
+			if (e) {
+				if (!stream->done)
+					[connection cancel:stream];
+				return e;
+			}
+		}
 		if (stream->sent != sent || stream->body.length != got || (stream->answered && !got))
 			c.last = CFAbsoluteTimeGetCurrent();
 		_sent = sent = stream->sent;
@@ -776,19 +908,10 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 		_streamError = refused ? -4 : ENOTCONN;
 		return NSURLErrorNetworkConnectionLost;
 	}
-	/* the names as CFHTTPMessage spells them, values of one name joined */
-	NSMutableDictionary *joined = [NSMutableDictionary dictionary];
-	for (NSArray *h in stream->headers) {
-		if ([h[0] isEqual:@"www-authenticate"])
-			[_offered addObject:h[1]];
-		NSString *old = joined[h[0]];
-		joined[h[0]] = old ? [NSString stringWithFormat:@"%@, %@", old, h[1]] : h[1];
-	}
-	CFHTTPMessageRef message = CFHTTPMessageCreateResponse(NULL, 200, NULL, kCFHTTPVersion1_1);
-	for (NSString *name in joined)
-		CFHTTPMessageSetHeaderFieldValue(message, (__bridge CFStringRef)name, (__bridge CFStringRef)joined[name]);
-	NSDictionary *headers = CFBridgingRelease(CFHTTPMessageCopyAllHeaderFields(message));
-	CFRelease(message);
+	NSDictionary *headers = [self _cfnTwoFields:stream];
+	NSInteger e = _responded ? 0 : [self _cfnHeaders:stream->status headers:headers request:q body:body];
+	if (e || (e = [self _cfnPiece:stream->body length:stream->body.length]))
+		return e;
 	return [self _cfnAnswer:q.URL status:stream->status headers:headers body:stream->body response:response data:result wire:wire];
 }
 
@@ -977,6 +1100,8 @@ send:
 			}
 		}
 
+		if ((error = [self _cfnHeaders:status headers:headers request:q body:body]))
+			goto out;
 		NSMutableData *raw = [NSMutableData data];
 		BOOL none = [q.HTTPMethod.uppercaseString isEqual:@"HEAD"] || status == 204 || status == 304;
 		NSString *length = CFNHeaderValue(headers, @"Content-Length");
@@ -1006,6 +1131,8 @@ send:
 					if (in.length >= NSMaxRange(nl) + n + 2) {
 						[raw appendData:[in subdataWithRange:NSMakeRange(NSMaxRange(nl), n)]];
 						[in replaceBytesInRange:NSMakeRange(0, NSMaxRange(nl) + n + 2) withBytes:NULL length:0];
+						if ((error = [self _cfnPiece:raw length:raw.length]))
+							goto out;
 						continue;
 					}
 				}
@@ -1018,10 +1145,15 @@ send:
 			}
 		} else {
 			unsigned long long want = length ? strtoull(length.UTF8String, NULL, 10) : ULLONG_MAX;
+			if ((error = [self _cfnPiece:in length:(NSUInteger)MIN(in.length, want)]))
+				goto out;
 			while (in.length < want && !end) {
 				if ((error = [self _cfnReceive:&c into:in end:&end]))
 					goto out;
 				_received = MIN(in.length, want);
+				if ((error = [self _cfnPiece:in length:(NSUInteger)MIN(in.length, want)]))
+					goto out;
+				c.last = CFAbsoluteTimeGetCurrent();
 			}
 			if (length && in.length < want) {
 				error = NSURLErrorNetworkConnectionLost;
@@ -1058,7 +1190,7 @@ out:
 		_streamError = proxyStream;
 	}
 	/* a server that wanted the certificate it did not get: macOS 26.7.2 tries once more, asking again */
-	if (_declined && error && error != NSURLErrorCancelled) {
+	if (_declined && error && error != NSURLErrorCancelled && !_responded) {
 		if (++_clientAsked < 2)
 			error = CFN_AGAIN;
 		else {
@@ -1511,9 +1643,11 @@ static BOOL storable(NSHTTPURLResponse *r)
 	if (!code && !fromCache && policy == NSURLRequestReturnCacheDataDontLoad)
 		code = NSURLErrorResourceUnavailable;
 
+	_streams = !_handler && delegate != nil;
 	CFNTrying *trying = [CFNTrying new], *proxyTrying = [CFNTrying new];
 	trying->rejected = [NSMutableSet set];
 	NSString *givenAuthorization = [q valueForHTTPHeaderField:@"Authorization"];
+	_given = givenAuthorization != nil;
 	BOOL fresh_ = YES;	/* q has not been sent yet */
 	for (int hops = 0; !code && !fromCache; ) {
 		response = nil;
@@ -1558,6 +1692,10 @@ static BOOL storable(NSHTTPURLResponse *r)
 		}
 		if (code)
 			break;
+		if (_responded) {
+			[self _cfnKnow:trying url:q.URL];
+			break;
+		}
 		if (body.length && [delegate respondsToSelector:@selector(URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:)]) {
 			int64_t all = body.length;
 			[session->_queue addOperationWithBlock:^{ [delegate URLSession:session task:self didSendBodyData:all totalBytesSent:all totalBytesExpectedToSend:all]; }];
@@ -1628,12 +1766,19 @@ static BOOL storable(NSHTTPURLResponse *r)
 	}
 	if (!code && _cancelled)
 		code = NSURLErrorCancelled;
+	if (_z) {
+		inflateEnd(_z);
+		free(_z);
+		_z = NULL;
+	}
+	if (_responded && !code)
+		response = _early;
 
 	NSCachedURLResponse *offer = nil;
 	if (!code) {
 		_response = response;
 		_expectedReceive = response.expectedContentLength;
-		_received = fromCache ? data.length : wire;
+		_received = fromCache || _responded ? data.length : wire;
 		BOOL kept = protocol ? offerIt : response.statusCode == 200 || storable(response);
 		if (!fromCache && get && _kind != KIND_DOWNLOAD && kept) {
 			NSCachedURLResponse *c = [[NSCachedURLResponse alloc] initWithResponse:response data:data];
@@ -1654,7 +1799,7 @@ static BOOL storable(NSHTTPURLResponse *r)
 
 	/* delegate callbacks, in Apple's order; a task with a completion handler has none */
 	if (!code && !_handler) {
-		if (_kind != KIND_DOWNLOAD && [delegate respondsToSelector:@selector(URLSession:dataTask:didReceiveResponse:completionHandler:)]) {
+		if (!_responded && _kind != KIND_DOWNLOAD && [delegate respondsToSelector:@selector(URLSession:dataTask:didReceiveResponse:completionHandler:)]) {
 			__block NSURLSessionResponseDisposition what = NSURLSessionResponseAllow;
 			dispatch_semaphore_t done = dispatch_semaphore_create(0);
 			[session->_queue addOperationWithBlock:^{
@@ -1670,7 +1815,7 @@ static BOOL storable(NSHTTPURLResponse *r)
 				_received = 0;
 			}
 		}
-		if (!code && _kind != KIND_DOWNLOAD && data.length && [delegate respondsToSelector:@selector(URLSession:dataTask:didReceiveData:)])
+		if (!code && !_responded && _kind != KIND_DOWNLOAD && data.length && [delegate respondsToSelector:@selector(URLSession:dataTask:didReceiveData:)])
 			[self _cfnOnQueue:^{ [delegate URLSession:session dataTask:(NSURLSessionDataTask *)self didReceiveData:data]; }];
 		if (!code && offer) {
 			__block NSCachedURLResponse *kept = nil;
@@ -1684,6 +1829,10 @@ static BOOL storable(NSHTTPURLResponse *r)
 			dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
 			if (kept && [response respondsToSelector:@selector(statusCode)] && storable(response))
 				[config->_cache storeCachedResponse:kept forRequest:q];
+		}
+		if (!code && !_responded && _kind == KIND_DOWNLOAD && data.length && [delegate respondsToSelector:@selector(URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:)]) {
+			int64_t n = data.length, expected = response.expectedContentLength;
+			[self _cfnOnQueue:^{ [delegate URLSession:session downloadTask:(NSURLSessionDownloadTask *)self didWriteData:n totalBytesWritten:n totalBytesExpectedToWrite:expected]; }];
 		}
 		if (!code && _kind == KIND_DOWNLOAD && [delegate respondsToSelector:@selector(URLSession:downloadTask:didFinishDownloadingToURL:)])
 			[self _cfnOnQueue:^{ [delegate URLSession:session downloadTask:(NSURLSessionDownloadTask *)self didFinishDownloadingToURL:file]; }];
