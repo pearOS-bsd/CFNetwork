@@ -17,10 +17,18 @@ dyld cache yet (other images import 521 names) and the image default is not swit
 `framework/src/URL` (Objective-C, BSD-2-Clause): NSURLRequest, NSURLResponse, NSHTTPCookie and its storage, NSURLCache, NSURLSession over HTTP/1.1.  Cookies
 and cache are kept in Apple's files (`binarycookies`, `Cache.db`).
 
-    sh framework/test/run-url.sh [OUTDIR] # on a Mac: the system's classes and ours against one local server, and each reading the other's files
+    sh framework/test/run-url.sh [OUTDIR] # on a Mac: the system's classes and ours against local servers, and each reading the other's files
+    CFN_OBJECTS=OUTDIR/o sh framework/test/run-url.sh  # the same, our classes using our streams and proxy functions (OUTDIR of build.sh)
+    sh framework/test/run-url-remote.sh DIR "ssh ..."  # on a machine without compiler (pearOS): DIR holds urltest built with BUILD_ONLY=1
 
-Not there: HTTP/2, connection reuse, authentication challenges and credential storage, background sessions, streamed bodies, WebSocket.  Not tested: TLS
-through NSURLSession, and these classes on pearOS (built on FreeBSD, run on the Mac).
+NSURLSession also has the server certificate challenge (NSURLProtectionSpace, NSURLCredential, NSURLAuthenticationChallenge) and goes through HTTP, HTTPS
+(CONNECT), SOCKS and PAC proxies.
+
+Run on pearOS: with our streams the output equals macOS 26.7.2 (URL sections, tls, proxy; only error texts that Foundation formats differ).  The image's
+own CFNetwork fails HTTPS through a proxy there; ours works.
+
+Not there: HTTP/2, connection reuse, HTTP and proxy authentication challenges, credential storage, client certificates, background sessions, streamed bodies,
+WebSocket, TLS 1.3 (SecureTransport ends at 1.2).
 
 ## Not done
 NSURLConnection, NSURLProtocol, the private `_CF*` interface, CFHTTPStream, the FTP streams, the HTTP server,
