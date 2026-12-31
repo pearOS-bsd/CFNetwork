@@ -163,6 +163,7 @@ extern NSString *const NSURLProtectionSpaceFTP, *const NSURLProtectionSpaceFTPPr
 
 @interface NSURLProtectionSpace : NSObject
 - (instancetype)initWithHost:(NSString *)host port:(NSInteger)port protocol:(NSString *)protocol realm:(NSString *)realm authenticationMethod:(NSString *)method;
+- (instancetype)initWithProxyHost:(NSString *)host port:(NSInteger)port type:(NSString *)type realm:(NSString *)realm authenticationMethod:(NSString *)method;
 - (NSString *)host;
 - (NSInteger)port;
 - (NSString *)protocol;
@@ -174,8 +175,22 @@ extern NSString *const NSURLProtectionSpaceFTP, *const NSURLProtectionSpaceFTPPr
 
 @interface NSURLCredential : NSObject
 + (NSURLCredential *)credentialForTrust:(SecTrustRef)trust;
++ (NSURLCredential *)credentialWithUser:(NSString *)user password:(NSString *)password persistence:(NSURLCredentialPersistence)persistence;
+- (NSURLCredentialPersistence)persistence;
 - (NSString *)user;
 - (NSString *)password;
+@end
+
+extern NSString *const NSURLCredentialStorageChangedNotification;
+
+@interface NSURLCredentialStorage : NSObject
++ (NSURLCredentialStorage *)sharedCredentialStorage;
+- (NSDictionary *)allCredentials;
+- (NSDictionary *)credentialsForProtectionSpace:(NSURLProtectionSpace *)space;
+- (NSURLCredential *)defaultCredentialForProtectionSpace:(NSURLProtectionSpace *)space;
+- (void)setCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space;
+- (void)setDefaultCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space;
+- (void)removeCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space;
 @end
 
 @interface NSURLAuthenticationChallenge : NSObject

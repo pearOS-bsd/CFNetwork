@@ -5,7 +5,7 @@ H="$(cd "$(dirname "$0")" && pwd)"; O="${1:-$H/../out-url}"; mkdir -p "$O"; O="$
 [ $# -ge 1 ] && shift
 R=""
 for c in URLRequest MutableURLRequest URLResponse HTTPURLResponse HTTPCookie HTTPCookieStorage CachedURLResponse URLCache URLSession URLSessionConfiguration \
-	URLSessionTask URLSessionDataTask URLCredential URLProtectionSpace URLAuthenticationChallenge URLSessionUploadTask URLSessionDownloadTask; do
+	URLSessionTask URLSessionDataTask URLCredential URLProtectionSpace URLAuthenticationChallenge URLCredentialStorage URLSessionUploadTask URLSessionDownloadTask; do
 	R="$R -DNS$c=PEAR$c"
 done
 F="-arch x86_64 -mmacosx-version-min=14.0 -fobjc-arc -w"
@@ -46,7 +46,7 @@ cd "$O" || exit 1
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=tls.example -addext "subjectAltName=DNS:tls.example,DNS:proxied.example,IP:127.0.0.1" \
 	-addext extendedKeyUsage=serverAuth -keyout key.pem -out cert.pem 2>openssl.log || { cat openssl.log; exit 1; }
 bad=0
-for s in ${*:-request response cookie storage stored session delegate cache cached tls proxy}; do
+for s in ${*:-request response cookie storage stored session delegate cache cached tls proxy auth}; do
 	for w in system ours; do
 		# each in its own home, so that cookies and cache are those of this run ("stored" and "cached" read what the run before them wrote)
 		case $s in stored|cached) ;; *) HOMEDIR=$(mktemp -d "$O/home-$w.XXXXXX"); echo "$HOMEDIR" > home-$w.path ;; esac

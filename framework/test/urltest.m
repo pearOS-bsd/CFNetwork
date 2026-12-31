@@ -358,9 +358,9 @@ static int tlsPort, proxyPort, socksPort;
 static NSString *portless(NSString *s)
 {
 	s = [s stringByReplacingOccurrencesOfString:base withString:@"BASE"];
-	int ports[] = { tlsPort, proxyPort, socksPort };
-	NSString *names[] = { @"TLSPORT", @"PROXYPORT", @"SOCKSPORT" };
-	for (int i = 0; i < 3; i++)
+	int ports[] = { tlsPort, proxyPort, socksPort, [[base componentsSeparatedByString:@":"].lastObject intValue] };
+	NSString *names[] = { @"TLSPORT", @"PROXYPORT", @"SOCKSPORT", @"PORT" };
+	for (int i = 0; i < 4; i++)
 		if (ports[i]) s = [s stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"%d", ports[i]] withString:names[i]];
 	return s;
 }
@@ -515,6 +515,216 @@ static void proxy(void)
 	plain(pac, @"http://direct.example.invalid/");
 }
 
+/* ---- passwords */
+@interface Asked : NSObject <NSURLSessionDataDelegate>
+@property (strong) dispatch_semaphore_t done;
+@property (strong) NSArray *answers;	/* per challenge: "user:password:persistence", "nil", "default", "cancel", "reject" */
+@property NSUInteger next;
+@property BOOL serverTrust;
+@end
+@implementation Asked
+- (void)answer:(NSURLAuthenticationChallenge *)ch from:(NSString *)who with:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))h
+{
+	NSURLProtectionSpace *p = ch.protectionSpace;
+	if ([p.authenticationMethod isEqual:NSURLAuthenticationMethodServerTrust]) { h(NSURLSessionAuthChallengeUseCredential, [C(@"NSURLCredential") credentialForTrust:p.serverTrust]); return; }
+	P(@"%@ challenge %@ host %@ port %@ protocol %@ realm %@ proxy %d %@ secure %d", who, p.authenticationMethod, p.host, portless([NSString stringWithFormat:@"%ld", (long)p.port]),
+		p.protocol, p.realm, p.isProxy, p.proxyType, p.receivesCredentialSecurely);
+	P(@"  failures %ld proposed %@ %d response %ld error %d sender %d", (long)ch.previousFailureCount, ch.proposedCredential.user, ch.proposedCredential.hasPassword,
+		(long)((NSHTTPURLResponse *)ch.failureResponse).statusCode, ch.error != nil, ch.sender != nil);
+	NSString *a = self.next < self.answers.count ? self.answers[self.next++] : @"default";
+	if ([a isEqual:@"default"]) h(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+	else if ([a isEqual:@"cancel"]) h(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+	else if ([a isEqual:@"reject"]) h(NSURLSessionAuthChallengeRejectProtectionSpace, nil);
+	else if ([a isEqual:@"nil"]) h(NSURLSessionAuthChallengeUseCredential, nil);
+	else if ([a isEqual:@"proposed"]) h(NSURLSessionAuthChallengeUseCredential, ch.proposedCredential);
+	else {
+		NSArray *k = [a componentsSeparatedByString:@":"];
+		h(NSURLSessionAuthChallengeUseCredential, [C(@"NSURLCredential") credentialWithUser:k[0] password:k[1] persistence:[k[2] intValue]]);
+	}
+}
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didReceiveChallenge:(NSURLAuthenticationChallenge *)c completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))h
+{
+	[self answer:c from:@"task" with:h];
+}
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveResponse:(NSURLResponse *)r completionHandler:(void (^)(NSURLSessionResponseDisposition))h
+{
+	P(@"response %ld", (long)((NSHTTPURLResponse *)r).statusCode);
+	h(NSURLSessionResponseAllow);
+}
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveData:(NSData *)d { P(@"data [%@]", portless([[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding])); }
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e
+{
+	errDetail(e);
+	dispatch_semaphore_signal(self.done);
+}
+@end
+
+@interface AskedSession : Asked
+@end
+@implementation AskedSession
+- (void)URLSession:(NSURLSession *)s didReceiveChallenge:(NSURLAuthenticationChallenge *)c completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))h
+{
+	[self answer:c from:@"session" with:h];
+}
+@end
+
+@interface SessionOnly : NSObject <NSURLSessionDataDelegate>
+@property (strong) dispatch_semaphore_t done;
+@property (strong) NSArray *answers;
+@end
+@implementation SessionOnly
+- (void)URLSession:(NSURLSession *)s didReceiveChallenge:(NSURLAuthenticationChallenge *)c completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))h
+{
+	P(@"session challenge %@", c.protectionSpace.authenticationMethod);
+	h(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+}
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e
+{
+	errDetail(e);
+	P(@"status %ld", (long)((NSHTTPURLResponse *)t.response).statusCode);
+	dispatch_semaphore_signal(self.done);
+}
+@end
+
+static void authlog(void)
+{
+	NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration]];
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	[[s dataTaskWithURL:U(@"/authlog") completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+		P(@"server saw [%@]", portless([[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]));
+		dispatch_semaphore_signal(done);
+	}] resume];
+	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+}
+
+static void stored_(NSURLCredentialStorage *st)
+{
+	NSDictionary *all = st.allCredentials;
+	NSMutableArray *a = [NSMutableArray array];
+	for (NSURLProtectionSpace *p in all)
+		for (NSString *u in all[p])
+			[a addObject:[NSString stringWithFormat:@"%@/%@/%@=%lu default %d", p.realm, p.authenticationMethod, u, (unsigned long)((NSURLCredential *)all[p][u]).persistence, [[st defaultCredentialForProtectionSpace:p].user isEqual:u]]];
+	P(@"storage %@", [[a sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@" ; "]);
+}
+
+static NSURLSession *asking(Asked *d, NSURLSessionConfiguration *c, NSArray *answers)
+{
+	d.done = dispatch_semaphore_create(0);
+	d.answers = answers;
+	c.timeoutIntervalForRequest = 20;
+	return [C(@"NSURLSession") sessionWithConfiguration:c delegate:d delegateQueue:nil];
+}
+
+static void get(NSURLSession *s, Asked *d, NSString *url)
+{
+	d.next = 0;
+	P(@"== %@ %@", portless(url), [d.answers componentsJoinedByString:@" "]);
+	[[s dataTaskWithURL:U(url)] resume];
+	dispatch_semaphore_wait(d.done, DISPATCH_TIME_FOREVER);
+	authlog();
+}
+
+static void once(Class who, NSDictionary *proxies, NSArray *answers, NSString *url)
+{
+	Asked *d = [who new];
+	NSURLSessionConfiguration *c = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+	if (proxies) c.connectionProxyDictionary = proxies;
+	NSURLSession *s = asking(d, c, answers);
+	get(s, d, url);
+	stored_(c.URLCredentialStorage);
+	[s finishTasksAndInvalidate];
+}
+
+static void auth(void)
+{
+	NSURLSessionConfiguration *e = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+	P(@"ephemeral storage %d shared %d", e.URLCredentialStorage != nil, e.URLCredentialStorage == [C(@"NSURLCredentialStorage") sharedCredentialStorage]);
+	for (NSString *type in @[NSURLProtectionSpaceHTTPProxy, NSURLProtectionSpaceHTTPSProxy, NSURLProtectionSpaceSOCKSProxy]) {
+		NSURLProtectionSpace *p = [[C(@"NSURLProtectionSpace") alloc] initWithProxyHost:@"px" port:8 type:type realm:@"r" authenticationMethod:nil];
+		P(@"proxy space protocol %@ type %@ proxy %d method %@ secure %d", p.protocol, p.proxyType, p.isProxy, p.authenticationMethod, p.receivesCredentialSecurely);
+	}
+	plain(nil, @"/basic");
+	authlog();
+	once([Asked class], nil, @[@"alice:secret:0"], @"/basic");
+	once([Asked class], nil, @[@"alice:secret:1"], @"/basic");
+	once([Asked class], nil, @[@"alice:no:1", @"alice:secret:1"], @"/basic");
+	once([Asked class], nil, @[@"alice:no:1", @"alice:no:1", @"alice:no:1"], @"/basic");
+	once([Asked class], nil, @[@"default"], @"/basic");
+	once([Asked class], nil, @[@"cancel"], @"/basic");
+	once([Asked class], nil, @[@"reject"], @"/basic");
+	once([Asked class], nil, @[@"nil"], @"/basic");
+	once([AskedSession class], nil, @[@"alice:secret:0"], @"/basic");
+	once([Asked class], nil, @[@"alice:secret:1"], @"/digest");
+	once([Asked class], nil, @[@"alice:secret:1"], @"/both");
+	once([Asked class], nil, @[@"reject", @"alice:secret:1"], @"/both");
+	once([Asked class], nil, @[@"alice:secret:1"], @"/unknown");
+	once([Asked class], nil, @[], [base stringByReplacingOccurrencesOfString:@"//" withString:@"//alice:secret@"].length ? [[base stringByReplacingOccurrencesOfString:@"//" withString:@"//alice:secret@"] stringByAppendingString:@"/basic"] : @"");
+	once([Asked class], nil, @[@"default"], [[base stringByReplacingOccurrencesOfString:@"//" withString:@"//alice:wrong@"] stringByAppendingString:@"/basic"]);
+
+	/* what a session remembers */
+	Asked *d = [Asked new];
+	NSURLSessionConfiguration *c = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+	NSURLSession *s = asking(d, c, @[@"alice:secret:1"]);
+	get(s, d, @"/basic");
+	get(s, d, @"/basic2");
+	get(s, d, @"/basic");
+	get(s, d, @"/other");
+	stored_(c.URLCredentialStorage);
+	[s finishTasksAndInvalidate];
+
+	/* where and how long */
+	for (NSString *first in @[@"alice:secret:0", @"alice:secret:1"]) {
+		d = [Asked new];
+		s = asking(d, [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration], @[first]);
+		for (NSString *p in @[@"/dir/basic", @"/dir/basic", @"/dir/sub/basic", @"/basic", @"/elsewhere/basic", @"/digest", @"/digest"])
+			get(s, d, p);
+		[s finishTasksAndInvalidate];
+	}
+	/* a delegate that has only the session's method */
+	SessionOnly *o = [SessionOnly new];
+	s = asking((Asked *)o, [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration], @[]);
+	P(@"== session only");
+	[[s dataTaskWithURL:U(@"/basic")] resume];
+	dispatch_semaphore_wait(o.done, DISPATCH_TIME_FOREVER);
+	authlog();
+	[s finishTasksAndInvalidate];
+
+	/* a default credential set before the request */
+	d = [Asked new];
+	c = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+	int port = [[base componentsSeparatedByString:@":"].lastObject intValue];
+	NSURLProtectionSpace *space = [[C(@"NSURLProtectionSpace") alloc] initWithHost:@"127.0.0.1" port:port protocol:@"http" realm:@"basic realm" authenticationMethod:NSURLAuthenticationMethodDefault];
+	[c.URLCredentialStorage setDefaultCredential:[C(@"NSURLCredential") credentialWithUser:@"alice" password:@"secret" persistence:1] forProtectionSpace:space];
+	s = asking(d, c, @[@"proposed"]);
+	get(s, d, @"/basic");
+	plain(nil, @"/basic");
+	stored_(c.URLCredentialStorage);
+	[c.URLCredentialStorage removeCredential:[c.URLCredentialStorage defaultCredentialForProtectionSpace:space] forProtectionSpace:space];
+	stored_(c.URLCredentialStorage);
+	[s finishTasksAndInvalidate];
+
+	/* a body is sent again */
+	d = [Asked new];
+	s = asking(d, [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration], @[@"alice:secret:0"]);
+	P(@"== POST");
+	[[s dataTaskWithRequest:M(@"/basic", @"POST", @"the body")] resume];
+	dispatch_semaphore_wait(d.done, DISPATCH_TIME_FOREVER);
+	authlog();
+	[s finishTasksAndInvalidate];
+
+	/* proxies that want a password */
+	NSDictionary *http = @{@"HTTPEnable": @1, @"HTTPProxy": @"127.0.0.1", @"HTTPPort": @(proxyPort)};
+	NSDictionary *https = @{@"HTTPSEnable": @1, @"HTTPSProxy": @"127.0.0.1", @"HTTPSPort": @(proxyPort)};
+	plain(http, @"http://auth.proxied.example/x");
+	authlog();
+	once([Asked class], http, @[@"alice:secret:1"], @"http://auth.proxied.example/x");
+	once([Asked class], http, @[@"cancel"], @"http://auth.proxied.example/x");
+	once([Asked class], https, @[@"alice:secret:1"], @"https://auth.proxied.example/hello");
+	once([Asked class], https, @[@"default"], @"https://auth.proxied.example/hello");
+	plain(https, @"https://auth.proxied.example/hello");
+	authlog();
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -524,7 +734,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

@@ -52,6 +52,8 @@ NSString *const NSURLCredentialStorageRemoveSynchronizableCredentials = @"NSURLC
 {
 	if ((self = [self initWithHost:host port:port protocol:nil realm:realm authenticationMethod:method]))
 		_proxyType = [type copy];
+	if (self)
+		_protocol = [type copy];
 	return self;
 }
 - (void)dealloc
@@ -77,7 +79,7 @@ NSString *const NSURLCredentialStorageRemoveSynchronizableCredentials = @"NSURLC
 - (BOOL)isProxy { return _proxyType != nil; }
 - (BOOL)receivesCredentialSecurely
 {
-	return [_protocol isEqual:NSURLProtectionSpaceHTTPS] || [_method isEqual:NSURLAuthenticationMethodServerTrust] || [_method isEqual:NSURLAuthenticationMethodHTTPDigest]
+	return (!_proxyType && [_protocol isEqual:NSURLProtectionSpaceHTTPS]) || [_method isEqual:NSURLAuthenticationMethodServerTrust] || [_method isEqual:NSURLAuthenticationMethodHTTPDigest]
 		|| [_method isEqual:NSURLAuthenticationMethodNTLM] || [_method isEqual:NSURLAuthenticationMethodNegotiate];
 }
 - (SecTrustRef)serverTrust { return _trust; }
@@ -193,4 +195,134 @@ NSString *const NSURLCredentialStorageRemoveSynchronizableCredentials = @"NSURLC
 - (NSURLResponse *)failureResponse { return _failureResponse; }
 - (NSError *)error { return _error; }
 - (id<NSURLAuthenticationChallengeSender>)sender { return _sender; }
+@end
+
+/*
+ * Kept in memory, for the life of the process.  Permanent credentials are not written to the keychain yet.
+ */
+@interface NSURLCredentialStorage () {
+	NSMutableDictionary *_credentials;	/* space -> user -> credential */
+	NSMutableDictionary *_defaults;		/* space -> credential */
+}
+@end
+
+@implementation NSURLCredentialStorage
++ (NSURLCredentialStorage *)sharedCredentialStorage
+{
+	static NSURLCredentialStorage *shared;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{ shared = [NSURLCredentialStorage new]; });
+	return shared;
+}
+- (instancetype)init
+{
+	if ((self = [super init])) {
+		_credentials = [NSMutableDictionary dictionary];
+		_defaults = [NSMutableDictionary dictionary];
+	}
+	return self;
+}
+/* the kept space that stands for this one: the default method stands for any method of the same place */
+- (NSURLProtectionSpace *)_cfnKey:(NSURLProtectionSpace *)space
+{
+	if (_credentials[space])
+		return space;
+	BOOL (^same)(id, id) = ^BOOL(id a, id b) { return a == b || [a isEqual:b]; };
+	for (NSURLProtectionSpace *k in _credentials)
+		if (k.port == space.port && same(k.host, space.host) && same(k.protocol, space.protocol) && same(k.realm, space.realm) && same(k.proxyType, space.proxyType)
+			&& ([k.authenticationMethod isEqual:NSURLAuthenticationMethodDefault] || [space.authenticationMethod isEqual:NSURLAuthenticationMethodDefault]))
+			return k;
+	return nil;
+}
+- (NSDictionary *)allCredentials
+{
+	@synchronized (self) {
+		NSMutableDictionary *all = [NSMutableDictionary dictionary];
+		for (NSURLProtectionSpace *k in _credentials)
+			all[k] = [_credentials[k] copy];
+		return all;
+	}
+}
+- (NSDictionary *)credentialsForProtectionSpace:(NSURLProtectionSpace *)space
+{
+	@synchronized (self) {
+		NSURLProtectionSpace *k = [self _cfnKey:space];
+		return k ? [_credentials[k] copy] : nil;
+	}
+}
+- (NSURLCredential *)defaultCredentialForProtectionSpace:(NSURLProtectionSpace *)space
+{
+	@synchronized (self) {
+		NSURLProtectionSpace *k = [self _cfnKey:space];
+		return k ? _defaults[k] : nil;
+	}
+}
+- (void)_cfnChanged
+{
+	[NSNotificationCenter.defaultCenter postNotificationName:NSURLCredentialStorageChangedNotification object:self];
+}
+- (void)setCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space
+{
+	if (!credential.user || credential.persistence == NSURLCredentialPersistenceNone)
+		return;
+	@synchronized (self) {
+		NSURLProtectionSpace *k = [self _cfnKey:space] ?: space;
+		NSMutableDictionary *users = _credentials[k] ?: [NSMutableDictionary dictionary];
+		users[credential.user] = credential;
+		_credentials[k] = users;
+		if ([_defaults[k] user] && [[_defaults[k] user] isEqual:credential.user])
+			_defaults[k] = credential;
+	}
+	[self _cfnChanged];
+}
+- (void)setDefaultCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space
+{
+	if (!credential.user || credential.persistence == NSURLCredentialPersistenceNone)
+		return;
+	[self setCredential:credential forProtectionSpace:space];
+	@synchronized (self) {
+		_defaults[[self _cfnKey:space] ?: space] = credential;
+	}
+}
+- (void)removeCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space
+{
+	if (!credential.user)
+		return;
+	@synchronized (self) {
+		NSURLProtectionSpace *k = [self _cfnKey:space];
+		if (!k)
+			return;
+		NSMutableDictionary *users = _credentials[k];
+		[users removeObjectForKey:credential.user];
+		if ([[_defaults[k] user] isEqual:credential.user])
+			[_defaults removeObjectForKey:k];
+		if (!users.count)
+			[_credentials removeObjectForKey:k];
+	}
+	[self _cfnChanged];
+}
+- (void)removeCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space options:(NSDictionary *)options
+{
+	[self removeCredential:credential forProtectionSpace:space];
+}
+- (void)getCredentialsForProtectionSpace:(NSURLProtectionSpace *)space task:(NSURLSessionTask *)task completionHandler:(void (^)(NSDictionary *))handler
+{
+	handler([self credentialsForProtectionSpace:space]);
+}
+- (void)setCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space task:(NSURLSessionTask *)task
+{
+	[self setCredential:credential forProtectionSpace:space];
+}
+- (void)removeCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space options:(NSDictionary *)options task:(NSURLSessionTask *)task
+{
+	[self removeCredential:credential forProtectionSpace:space];
+}
+- (void)getDefaultCredentialForProtectionSpace:(NSURLProtectionSpace *)space task:(NSURLSessionTask *)task completionHandler:(void (^)(NSURLCredential *))handler
+{
+	handler([self defaultCredentialForProtectionSpace:space]);
+}
+- (void)setDefaultCredential:(NSURLCredential *)credential forProtectionSpace:(NSURLProtectionSpace *)space task:(NSURLSessionTask *)task
+{
+	[self setDefaultCredential:credential forProtectionSpace:space];
+}
 @end

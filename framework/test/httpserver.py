@@ -1,12 +1,50 @@
 #!/usr/bin/env python3
 """The servers of urltest.m: python3 -I httpserver.py [CERT KEY], prints the ports it listens on: HTTP; with a certificate also HTTPS, an HTTP proxy
 (absolute URIs and CONNECT) and a SOCKS 5 proxy.  Both proxies take any host name and serve it themselves, so no name has to resolve."""
-import gzip, select, socket, socketserver, ssl, sys, threading, time, zlib
+import base64, gzip, hashlib, re, select, socket, socketserver, ssl, sys, threading, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def md5(s):
+    return hashlib.md5(s.encode()).hexdigest()
+
+
+def authorised(value, scheme, realm, method):
+    """alice's password is "secret" """
+    if not value or not value.lower().startswith(scheme.lower() + " "):
+        return False
+    rest = value.split(" ", 1)[1]
+    if scheme == "Basic":
+        return base64.b64decode(rest).decode("utf-8", "replace") == "alice:secret"
+    d = dict((k, v.strip('"')) for k, v in re.findall(r'(\w+)=("[^"]*"|[^,\s]*)', rest))
+    a1, a2 = md5("alice:%s:secret" % realm), md5("%s:%s" % (method, d.get("uri", "")))
+    want = md5("%s:%s:%s:%s:%s:%s" % (a1, d.get("nonce"), d.get("nc"), d.get("cnonce"), d.get("qop"), a2))
+    return d.get("username") == "alice" and d.get("response") == want
+
+
+DIGEST = 'Digest realm="digest realm", nonce="0123456789abcdef", qop="auth", opaque="op"'
+CHALLENGES = {
+    "/basic": ['Basic realm="basic realm"'], "/basic2": ['Basic realm="basic realm"'], "/other": ['Basic realm="other realm"'],
+    "/digest": [DIGEST], "/both": ['Basic realm="basic realm"', DIGEST], "/unknown": ['Foo realm="x"'],
+    "/dir/basic": ['Basic realm="basic realm"'], "/dir/sub/basic": ['Basic realm="basic realm"'], "/elsewhere/basic": ['Basic realm="basic realm"'],
+}
 
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def auth(self, p, data):
+        """the pages behind a password; each request is noted for /authlog"""
+        value = self.headers.get("Authorization")
+        H.authlog.append("%s %s %s" % (self.command, p, value.split(" ")[0] if value else "-"))
+        offered = CHALLENGES[p]
+        for c in offered:
+            scheme = c.split(" ")[0]
+            realm = c.split('"')[1]
+            if scheme != "Foo" and authorised(value, scheme, realm, self.command):
+                self.send(200, ("welcome by %s %s" % (scheme, data.decode("latin-1"))).encode(), [("Content-Type", "text/plain")])
+                return
+        self.send(401, b"who are you", [("WWW-Authenticate", c) for c in offered] + [("Content-Type", "text/plain")])
 
     def log_message(self, *a):
         pass
@@ -35,7 +73,12 @@ class H(BaseHTTPRequestHandler):
         data = self.rfile.read(n) if n else b""
         p = self.path
         text = [("Content-Type", "text/plain; charset=utf-8")]
-        if p == "/hello":
+        if p in CHALLENGES:
+            self.auth(p, data)
+        elif p == "/authlog":
+            seen, H.authlog[:] = "\n".join(H.authlog), []
+            self.send(200, seen.encode(), text)
+        elif p == "/hello":
             self.send(200, b"hello", text)
         elif p == "/echo":
             names = ("accept", "accept-encoding", "connection", "content-type", "content-length", "cookie", "x-test", "x-extra")
@@ -93,6 +136,7 @@ class H(BaseHTTPRequestHandler):
     hits2 = 0
     http_port = tls_port = proxy_port = 0
     connect = socks_seen = "nothing"
+    authlog = []
     do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = handle_any
 
 
@@ -124,6 +168,12 @@ class Proxy(H):
         n = int(self.headers.get("Content-Length") or 0)
         if n:
             self.rfile.read(n)
+        if self.path.startswith("http://auth."):
+            value = self.headers.get("Proxy-Authorization")
+            H.authlog.append("proxy %s %s %s" % (self.command, self.path, value.split(" ")[0] if value else "-"))
+            if not authorised(value, "Basic", "proxy realm", self.command):
+                self.send(407, b"proxy: who are you", [("Proxy-Authenticate", 'Basic realm="proxy realm"')])
+                return
         lines = ["proxy got %s %s" % (self.command, self.path)]
         lines += ["%s: %s" % (k.lower(), v) for k, v in sorted(self.headers.items(), key=lambda kv: kv[0].lower())
                   if k.lower() in ("host", "connection", "proxy-connection", "proxy-authorization", "accept-encoding")]
@@ -136,6 +186,16 @@ class Proxy(H):
         if self.path.startswith("refused.example:"):
             self.send(403, b"no", [])
             return
+        if self.path.startswith("auth."):
+            value = self.headers.get("Proxy-Authorization")
+            H.authlog.append("proxy CONNECT %s %s" % (self.path, value.split(" ")[0] if value else "-"))
+            if not authorised(value, "Basic", "proxy realm", "CONNECT"):
+                self.close_connection = False
+                self.send_response_only(407)
+                self.send_header("Proxy-Authenticate", 'Basic realm="proxy realm"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
         other = socket.create_connection(("127.0.0.1", H.tls_port))
         self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
         tunnel(self.connection, other)

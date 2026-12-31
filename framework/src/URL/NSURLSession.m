@@ -56,12 +56,14 @@ static NSURLSessionConfiguration *blank(Class c)
 	NSURLSessionConfiguration *s = blank(self);
 	s->_cookies = [NSHTTPCookieStorage sharedHTTPCookieStorage];
 	s->_cache = [NSURLCache sharedURLCache];
+	s->_credentials = [NSURLCredentialStorage sharedCredentialStorage];
 	return s;
 }
 + (NSURLSessionConfiguration *)ephemeralSessionConfiguration
 {
 	NSURLSessionConfiguration *s = blank(self);
 	s->_cookies = [[NSHTTPCookieStorage alloc] _initCFNFile:nil];
+	s->_credentials = [NSURLCredentialStorage new];
 	s->_cache = [[NSURLCache alloc] initWithMemoryCapacity:512000 diskCapacity:0 diskPath:nil];
 	return s;
 }
@@ -141,6 +143,7 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	NSUInteger _next;
 	BOOL _invalid, _shared;
 	NSString *_description;
+	NSMutableArray *_known;	/* CFNKnown */
 }
 @end
 
@@ -163,6 +166,10 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	int _streamDomain, _streamError;
 	id _trust;	/* SecTrustRef */
 	NSString *_name;	/* "LocalDataTask <UUID>.<n>" */
+	NSString *_authorization, *_proxyAuthorization;	/* the header values to send */
+	NSMutableArray *_offered, *_proxyOffered;	/* WWW-Authenticate and Proxy-Authenticate lines of the last answer */
+	NSString *_proxyHost;
+	NSInteger _proxyPort;
 }
 @end
 
@@ -175,9 +182,42 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 - (void)cancelAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch {}
 @end
 
+/* a password that worked, sent again without being asked for to the same folder and below */
+@interface CFNKnown : NSObject {
+@public
+	NSString *origin, *folder;
+	id auth;	/* CFHTTPAuthenticationRef */
+	NSURLCredential *credential;
+}
+@end
+@implementation CFNKnown
+@end
+
+/* what one task has tried */
+@interface CFNTrying : NSObject {
+@public
+	NSMutableSet *rejected;		/* methods the delegate refused */
+	NSURLCredential *tried;		/* the one the delegate or the storage gave last */
+	id auth;			/* CFHTTPAuthenticationRef of what is being sent */
+	NSURLCredential *sending;
+	NSInteger failures;
+	BOOL fromURL, giveUp;
+}
+@end
+@implementation CFNTrying
+@end
+
 @interface NSURLSession (CFNTasks)
 - (void)_cfnDone:(NSURLSessionTask *)t;
 @end
+
+/* by way of CFHost, so that the streams are CFNetwork's own (CFStreamCreatePairWithSocketToHost is CoreFoundation's) */
+static void streamsTo(NSString *host, UInt32 port, CFReadStreamRef *in, CFWriteStreamRef *out)
+{
+	CFHostRef h = CFHostCreateWithName(NULL, (__bridge CFStringRef)host);
+	CFStreamCreatePairWithSocketToCFHost(NULL, h, (SInt32)port, in, out);
+	CFRelease(h);
+}
 
 @implementation NSURLSessionTask
 - (NSUInteger)taskIdentifier { return _identifier; }
@@ -500,6 +540,8 @@ static void pacDone(void *info, CFArrayRef proxies, CFErrorRef error)
 	ifMissing(@"Connection", @"keep-alive");
 	if (absolute)
 		ifMissing(@"Proxy-Connection", @"keep-alive");
+	if (_authorization)
+		ifMissing(@"Authorization", _authorization);
 	NSString *method = q.HTTPMethod.uppercaseString;
 	if (body.length)
 		ifMissing(@"Content-Type", @"application/x-www-form-urlencoded");
@@ -522,7 +564,7 @@ static void pacDone(void *info, CFArrayRef proxies, CFErrorRef error)
 }
 
 /* the header block "HTTP/1.1 200 OK\r\nName: value\r\n..."; several headers of one name are joined with ", " */
-static NSInteger parseHead(NSString *head, NSMutableDictionary *h)
+static NSInteger parseHead(NSString *head, NSMutableDictionary *h, NSMutableArray *www, NSMutableArray *proxy)
 {
 	NSArray *lines = [head componentsSeparatedByString:@"\r\n"];
 	NSArray *status = [lines.firstObject componentsSeparatedByString:@" "];
@@ -535,6 +577,10 @@ static NSInteger parseHead(NSString *head, NSMutableDictionary *h)
 			continue;
 		NSString *k = [l substringToIndex:colon.location];
 		NSString *v = [[l substringFromIndex:colon.location + 1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+		if ([k caseInsensitiveCompare:@"WWW-Authenticate"] == NSOrderedSame)
+			[www addObject:v];
+		else if ([k caseInsensitiveCompare:@"Proxy-Authenticate"] == NSOrderedSame)
+			[proxy addObject:v];
 		NSString *old = CFNHeaderKey(h, k);
 		if (old)
 			h[old] = [NSString stringWithFormat:@"%@, %@", h[old], v];
@@ -587,14 +633,18 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 	NSString *host = url.host;
 	_streamDomain = _streamError = 0;
 	_trust = nil;
+	_offered = [NSMutableArray array];
+	_proxyOffered = [NSMutableArray array];
+	_proxyHost = proxyHost;
+	_proxyPort = proxyPort.integerValue;
 	Connection c = { .timeout = q.timeoutInterval, .last = CFAbsoluteTimeGetCurrent() };
 	/* a request without a time-out of its own takes the session's */
 	if (c.timeout == 60)
 		c.timeout = _session->_configuration->_requestTimeout;
 	if (absolute)
-		CFStreamCreatePairWithSocketToHost(NULL, (__bridge CFStringRef)proxyHost, proxyPort.unsignedIntValue, &c.in, &c.out);
+		streamsTo(proxyHost, proxyPort.unsignedIntValue, &c.in, &c.out);
 	else
-		CFStreamCreatePairWithSocketToHost(NULL, (__bridge CFStringRef)host, port, &c.in, &c.out);
+		streamsTo(host, port, &c.in, &c.out);
 	if (!c.in || !c.out)
 		return NSURLErrorCannotConnectToHost;
 	CFReadStreamSetProperty(c.in, kCFStreamPropertyShouldCloseNativeSocket, kCFBooleanTrue);
@@ -605,8 +655,11 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 	if (tls) {
 		if (proxy && !socks) {
 			/* macOS 26.7.2 sends no User-Agent with CONNECT: an empty value takes it out */
+			NSMutableDictionary *extra = [@{@"Host": host, @"User-Agent": @""} mutableCopy];
+			if (_proxyAuthorization)
+				extra[@"Proxy-Authorization"] = _proxyAuthorization;
 			NSDictionary *d = @{(__bridge id)kCFStreamPropertyCONNECTProxyHost: proxyHost, (__bridge id)kCFStreamPropertyCONNECTProxyPort: proxyPort,
-				(__bridge id)kCFStreamPropertyCONNECTAdditionalHeaders: @{@"Host": host, @"User-Agent": @""}};
+				(__bridge id)kCFStreamPropertyCONNECTAdditionalHeaders: extra};
 			CFReadStreamSetProperty(c.in, kCFStreamPropertyCONNECTProxy, (__bridge CFTypeRef)d);
 		}
 		/* the certificates are checked here, after the handshake and before anything is sent: a delegate has a word */
@@ -664,7 +717,8 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 				continue;
 			}
 			headers = [NSMutableDictionary dictionary];
-			status = parseHead([[NSString alloc] initWithData:[in subdataWithRange:NSMakeRange(0, r.location)] encoding:NSISOLatin1StringEncoding], headers);
+			[_offered removeAllObjects];
+			status = parseHead([[NSString alloc] initWithData:[in subdataWithRange:NSMakeRange(0, r.location)] encoding:NSISOLatin1StringEncoding], headers, _offered, _proxyOffered);
 			[in replaceBytesInRange:NSMakeRange(0, NSMaxRange(r)) withBytes:NULL length:0];
 			if (status < 0) {
 				error = NSURLErrorBadServerResponse;
@@ -736,6 +790,19 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 			[*response _cfnSetExpectedContentLength:decoded.length];
 	}
 out:
+	/* a tunnel the proxy wants a password for */
+	if (tls && error && proxy && !socks && !c.connected) {
+		CFHTTPMessageRef answer = (CFHTTPMessageRef)CFReadStreamCopyProperty(c.in, kCFStreamPropertyCONNECTResponse);
+		if (answer) {
+			if (CFHTTPMessageIsHeaderComplete(answer) && CFHTTPMessageGetResponseStatusCode(answer) == 407) {
+				NSString *offer = CFBridgingRelease(CFHTTPMessageCopyHeaderFieldValue(answer, CFSTR("Proxy-Authenticate")));
+				if (offer)
+					[_proxyOffered addObject:offer];
+				proxyStream = -2102;
+			}
+			CFRelease(answer);
+		}
+	}
 	/* nothing came back through the proxy */
 	if (proxyFailure && error && !c.connected && (error == NSURLErrorCannotConnectToHost || error == NSURLErrorSecureConnectionFailed || error == NSURLErrorNetworkConnectionLost)) {
 		error = proxyFailure;
@@ -747,6 +814,229 @@ out:
 	CFRelease(c.in);
 	CFRelease(c.out);
 	return error;
+}
+
+/* ---- passwords ---- */
+
+/* the realm of an answer is the last one any of its challenges names */
+static NSString *realmOf(NSArray *challenges)
+{
+	NSString *all = [challenges componentsJoinedByString:@", "];
+	NSRange r = [all rangeOfString:@"realm=\"" options:NSBackwardsSearch | NSCaseInsensitiveSearch];
+	if (r.location == NSNotFound)
+		return nil;
+	NSString *rest = [all substringFromIndex:NSMaxRange(r)];
+	NSRange end = [rest rangeOfString:@"\""];
+	return end.location == NSNotFound ? rest : [rest substringToIndex:end.location];
+}
+
+/* the challenge of a scheme: "Digest ..." up to the next one */
+static NSString *challengeOf(NSArray *challenges, NSString *scheme)
+{
+	for (NSString *c in challenges) {
+		NSRange r = [c rangeOfString:[scheme stringByAppendingString:@" "] options:NSCaseInsensitiveSearch];
+		if (r.location != NSNotFound)
+			return [c substringFromIndex:r.location];
+	}
+	return nil;
+}
+
+static id authenticationFrom(NSURL *url, NSString *challenge)
+{
+	CFHTTPMessageRef m = CFHTTPMessageCreateResponse(NULL, 401, NULL, kCFHTTPVersion1_1);
+	CFHTTPMessageSetHeaderFieldValue(m, CFSTR("WWW-Authenticate"), (__bridge CFStringRef)challenge);
+	_CFHTTPMessageSetResponseURL(m, (__bridge CFURLRef)url);
+	id a = CFBridgingRelease(CFHTTPAuthenticationCreateFromResponse(NULL, m));
+	CFRelease(m);
+	return a;
+}
+
+/* the Authorization header for q */
+static NSString *headerFor(NSURLRequest *q, id auth, NSURLCredential *credential)
+{
+	CFHTTPMessageRef m = CFHTTPMessageCreateRequest(NULL, (__bridge CFStringRef)q.HTTPMethod, (__bridge CFURLRef)q.URL.absoluteURL, kCFHTTPVersion1_1);
+	CFStreamError e;
+	NSString *value = nil;
+	if (CFHTTPMessageApplyCredentials(m, (__bridge CFHTTPAuthenticationRef)auth, (__bridge CFStringRef)credential.user, (__bridge CFStringRef)(credential.password ?: @""), &e))
+		value = CFBridgingRelease(CFHTTPMessageCopyHeaderFieldValue(m, CFSTR("Authorization")));
+	CFRelease(m);
+	return value;
+}
+
+static NSString *originOf(NSURL *url)
+{
+	return [NSString stringWithFormat:@"%@://%@:%@", url.scheme.lowercaseString, url.host.lowercaseString, url.port ?: ([url.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame ? @443 : @80)];
+}
+
+static NSString *folderOf(NSURL *url)
+{
+	NSString *path = [NSURLComponents componentsWithURL:url.absoluteURL resolvingAgainstBaseURL:NO].percentEncodedPath;
+	NSRange r = [path rangeOfString:@"/" options:NSBackwardsSearch];
+	return r.location == NSNotFound ? @"/" : [path substringToIndex:NSMaxRange(r)];
+}
+
+/* the header to send before being asked: of the deepest folder that holds the URL */
+- (NSString *)_cfnKnownFor:(NSURLRequest *)q
+{
+	NSURLSession *session = _session;
+	CFNKnown *best = nil;
+	@synchronized (session) {
+		for (CFNKnown *k in session->_known)
+			if ([k->origin isEqual:originOf(q.URL)] && [folderOf(q.URL) hasPrefix:k->folder] && (!best || k->folder.length > best->folder.length))
+				best = k;
+	}
+	return best ? headerFor(q, best->auth, best->credential) : nil;
+}
+
+- (void)_cfnKnow:(CFNTrying *)t url:(NSURL *)url
+{
+	if (!t->sending || t->sending.persistence == NSURLCredentialPersistenceNone)
+		return;
+	CFNKnown *k = [CFNKnown new];
+	k->origin = originOf(url);
+	k->folder = folderOf(url);
+	k->auth = t->auth;
+	k->credential = t->sending;
+	NSURLSession *session = _session;
+	@synchronized (session) {
+		for (NSUInteger i = session->_known.count; i--; ) {
+			CFNKnown *o = session->_known[i];
+			if ([o->origin isEqual:k->origin] && [o->folder isEqual:k->folder])
+				[session->_known removeObjectAtIndex:i];
+		}
+		[session->_known addObject:k];
+	}
+}
+
+/* asks the delegate's task method; NO when it has none */
+- (BOOL)_cfnAsk:(NSURLProtectionSpace *)space proposed:(NSURLCredential *)proposed failures:(NSInteger)failures response:(NSURLResponse *)response
+	answer:(NSURLSessionAuthChallengeDisposition *)disposition credential:(NSURLCredential **)credential
+{
+	NSURLSession *session = _session;
+	id delegate = session->_delegate;
+	if (![delegate respondsToSelector:@selector(URLSession:task:didReceiveChallenge:completionHandler:)])
+		return NO;
+	NSURLAuthenticationChallenge *challenge = [[NSURLAuthenticationChallenge alloc] initWithProtectionSpace:space proposedCredential:proposed previousFailureCount:failures
+		failureResponse:response error:nil sender:[CFNChallengeSender new]];
+	__block NSURLSessionAuthChallengeDisposition d = NSURLSessionAuthChallengePerformDefaultHandling;
+	__block NSURLCredential *c = nil;
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	[session->_queue addOperationWithBlock:^{
+		[delegate URLSession:session task:self didReceiveChallenge:challenge completionHandler:^(NSURLSessionAuthChallengeDisposition what, NSURLCredential *with) {
+			d = what;
+			c = with;
+			dispatch_semaphore_signal(done);
+		}];
+	}];
+	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+	*disposition = d;
+	*credential = c;
+	return YES;
+}
+
+/* a 401 answer: YES to send q again (with _authorization, or without when giving up); NO to take the answer; *code to fail */
+- (BOOL)_cfnChallenge:(CFNTrying *)t request:(NSURLRequest *)q response:(NSHTTPURLResponse *)response code:(NSInteger *)code
+{
+	if (t->giveUp)
+		return NO;
+	if (t->sending)
+		t->failures++;
+	t->sending = nil;
+	_authorization = nil;
+	NSURL *url = q.URL;
+	NSURLCredentialStorage *storage = _session->_configuration->_credentials;
+	BOOL https = [url.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame;
+	for (;;) {
+		NSString *method = nil, *challenge = nil;
+		BOOL offered = NO;
+		for (NSString *scheme in @[@"Digest", @"Basic"]) {
+			NSString *c = challengeOf(_offered, scheme);
+			NSString *m = [scheme isEqual:@"Basic"] ? NSURLAuthenticationMethodHTTPBasic : NSURLAuthenticationMethodHTTPDigest;
+			if (!c)
+				continue;
+			offered = YES;
+			if (![t->rejected containsObject:m]) {
+				challenge = c;
+				method = m;
+				break;
+			}
+		}
+		if (!offered)
+			return NO;
+		id auth = challenge ? authenticationFrom(url, challenge) : nil;
+		if (!auth)
+			break;
+		NSURLProtectionSpace *space = [[NSURLProtectionSpace alloc] initWithHost:url.host port:url.port ? url.port.integerValue : https ? 443 : 80
+			protocol:https ? NSURLProtectionSpaceHTTPS : NSURLProtectionSpaceHTTP realm:realmOf(_offered) authenticationMethod:method];
+		NSURLCredential *use = nil;
+		if (!t->fromURL && url.user && url.password) {
+			t->fromURL = YES;
+			use = [NSURLCredential credentialWithUser:url.user.stringByRemovingPercentEncoding password:url.password.stringByRemovingPercentEncoding
+				persistence:NSURLCredentialPersistenceForSession];
+			[storage setDefaultCredential:use forProtectionSpace:space];
+		} else {
+			NSURLCredential *proposed = t->tried ?: t->fromURL ? nil : [storage defaultCredentialForProtectionSpace:space];
+			NSURLSessionAuthChallengeDisposition d = NSURLSessionAuthChallengePerformDefaultHandling;
+			NSURLCredential *given = nil;
+			BOOL asked = [self _cfnAsk:space proposed:proposed failures:t->failures response:response answer:&d credential:&given];
+			if (asked && d == NSURLSessionAuthChallengeCancelAuthenticationChallenge) {
+				*code = NSURLErrorCancelled;
+				_cancelled = 1;
+				return NO;
+			}
+			if (asked && d == NSURLSessionAuthChallengeRejectProtectionSpace) {
+				[t->rejected addObject:method];
+				continue;
+			}
+			if (asked && d == NSURLSessionAuthChallengeUseCredential && given.user) {
+				use = given;
+				if (use != proposed)
+					[storage setDefaultCredential:use forProtectionSpace:space];
+			} else if ((!asked || d == NSURLSessionAuthChallengePerformDefaultHandling) && proposed && !t->failures)
+				use = proposed;
+			if (use)
+				t->tried = use;
+		}
+		if (!use)
+			break;
+		t->auth = auth;
+		t->sending = use;
+		_authorization = headerFor(q, auth, use);
+		return _authorization != nil;
+	}
+	/* no password: macOS asks once more without one and takes that answer */
+	t->giveUp = YES;
+	return YES;
+}
+
+/* a proxy that wants a password for the tunnel: YES to try again with _proxyAuthorization */
+- (BOOL)_cfnProxyChallenge:(CFNTrying *)t code:(NSInteger *)code
+{
+	if (!challengeOf(_proxyOffered, @"Basic"))
+		return NO;
+	NSURLProtectionSpace *space = [[NSURLProtectionSpace alloc] initWithProxyHost:_proxyHost port:_proxyPort type:NSURLProtectionSpaceHTTPSProxy realm:nil
+		authenticationMethod:NSURLAuthenticationMethodHTTPBasic];
+	NSURLCredential *proposed = t->tried ?: [_session->_configuration->_credentials defaultCredentialForProtectionSpace:space];
+	NSURLSessionAuthChallengeDisposition d = NSURLSessionAuthChallengePerformDefaultHandling;
+	NSURLCredential *given = nil, *use = nil;
+	NSHTTPURLResponse *answer = [[NSHTTPURLResponse alloc] initWithURL:_current.URL statusCode:407 HTTPVersion:@"HTTP/1.1" headerFields:@{}];
+	BOOL asked = [self _cfnAsk:space proposed:proposed failures:t->failures response:answer answer:&d credential:&given];
+	if (asked && d == NSURLSessionAuthChallengeCancelAuthenticationChallenge) {
+		*code = NSURLErrorCancelled;
+		_cancelled = 1;
+		return NO;
+	}
+	if (asked && d == NSURLSessionAuthChallengeUseCredential && given.user)
+		use = given;
+	else if ((!asked || d == NSURLSessionAuthChallengePerformDefaultHandling) && proposed && !t->failures)
+		use = proposed;
+	if (!use)
+		return NO;
+	t->tried = use;
+	t->failures++;
+	NSData *pair = [[NSString stringWithFormat:@"%@:%@", use.user, use.password ?: @""] dataUsingEncoding:NSUTF8StringEncoding];
+	_proxyAuthorization = [@"Basic " stringByAppendingString:[pair base64EncodedStringWithOptions:0]];
+	return YES;
 }
 
 /* ---- the cache ---- */
@@ -818,19 +1108,44 @@ static BOOL storable(NSHTTPURLResponse *r)
 	if (!code && !fromCache && policy == NSURLRequestReturnCacheDataDontLoad)
 		code = NSURLErrorResourceUnavailable;
 
-	for (int hops = 0; !code && !fromCache; hops++) {
+	CFNTrying *trying = [CFNTrying new], *proxyTrying = [CFNTrying new];
+	trying->rejected = [NSMutableSet set];
+	NSString *givenAuthorization = [q valueForHTTPHeaderField:@"Authorization"];
+	BOOL fresh_ = YES;	/* q has not been sent yet */
+	for (int hops = 0; !code && !fromCache; ) {
 		response = nil;
+		if (fresh_ && !givenAuthorization)
+			_authorization = [self _cfnKnownFor:q];
+		fresh_ = NO;
 		code = [self _cfnExchange:q body:body response:&response data:&data wire:&wire];
+		if (code == CFN_HTTPS_PROXY_FAILURE && _streamError == -2102) {
+			NSInteger other = 0;
+			if ([self _cfnProxyChallenge:proxyTrying code:&other]) {
+				code = 0;
+				continue;
+			}
+			if (other) {
+				code = other;
+				_streamError = 0;
+			}
+		}
 		if (code)
 			break;
 		NSHTTPCookieStorage *jar = config->_cookies;
 		if (q.HTTPShouldHandleCookies && config->_setCookies && jar)
 			[jar setCookies:[NSHTTPCookie cookiesWithResponseHeaderFields:response.allHeaderFields forURL:q.URL] forURL:q.URL mainDocumentURL:q.mainDocumentURL ?: q.URL];
 		NSInteger s = response.statusCode;
+		if (s == 401 && !givenAuthorization) {
+			if ([self _cfnChallenge:trying request:q response:response code:&code])
+				continue;
+			if (code)
+				break;
+		} else
+			[self _cfnKnow:trying url:q.URL];
 		NSString *location = CFNHeaderValue(response.allHeaderFields, @"Location");
 		if (!(location && (s == 301 || s == 302 || s == 303 || s == 307 || s == 308)))
 			break;
-		if (hops >= 20) {
+		if (hops++ >= 20) {
 			code = NSURLErrorHTTPTooManyRedirects;
 			break;
 		}
@@ -866,6 +1181,10 @@ static BOOL storable(NSHTTPURLResponse *r)
 		} else
 			q = n;
 		@synchronized (self) { _current = [q copy]; }
+		trying = [CFNTrying new];
+		trying->rejected = [NSMutableSet set];
+		_authorization = nil;
+		fresh_ = YES;
 	}
 	if (!code && _cancelled)
 		code = NSURLErrorCancelled;
@@ -971,6 +1290,7 @@ static NSURLSession *sharedSession;
 		}
 		_queue = q;
 		_tasks = [NSMutableArray array];
+		_known = [NSMutableArray array];
 	}
 	return self;
 }

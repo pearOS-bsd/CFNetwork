@@ -36,3 +36,5 @@ extern const CFStringRef kCFStreamPropertyCONNECTProxy, kCFStreamPropertyCONNECT
 extern const CFStringRef kCFStreamPropertySSLPeerTrust;
 /* kCFErrorHTTPProxyConnectionFailure and kCFErrorHTTPSProxyConnectionFailure of CFNetworkErrors.h */
 enum { CFN_HTTP_PROXY_FAILURE = 306, CFN_HTTPS_PROXY_FAILURE = 310 };
+/* CFHTTPMessagePriv */
+extern void _CFHTTPMessageSetResponseURL(CFHTTPMessageRef response, CFURLRef url);

@@ -57,6 +57,7 @@ extern NSString *const NSLocalizedRecoverySuggestionErrorKey, *const NSURLErrorF
 @end
 @interface NSString (CFNAdditions)
 - (BOOL)containsString:(NSString *)s;
+@property (readonly) NSString *stringByRemovingPercentEncoding;
 - (BOOL)isAbsolutePath;
 @property (readonly, getter=isAbsolutePath) BOOL absolutePath;
 @end
