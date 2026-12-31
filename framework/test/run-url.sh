@@ -5,7 +5,7 @@ H="$(cd "$(dirname "$0")" && pwd)"; O="${1:-$H/../out-url}"; mkdir -p "$O"; O="$
 [ $# -ge 1 ] && shift
 R=""
 for c in URLRequest MutableURLRequest URLResponse HTTPURLResponse HTTPCookie HTTPCookieStorage CachedURLResponse URLCache URLSession URLSessionConfiguration \
-	URLSessionTask URLSessionDataTask URLSessionUploadTask URLSessionDownloadTask; do
+	URLSessionTask URLSessionDataTask URLCredential URLProtectionSpace URLAuthenticationChallenge URLSessionUploadTask URLSessionDownloadTask; do
 	R="$R -DNS$c=PEAR$c"
 done
 F="-arch x86_64 -mmacosx-version-min=14.0 -fobjc-arc -w"
@@ -14,31 +14,44 @@ for m in "$H"/../src/URL/*.m; do
 	o="$O/$(basename "$m" .m).o"; OBJS="$OBJS $o"
 	clang $F $R -DCFN_TEST=1 -c "$m" -o "$o" || exit 1
 done
-clang $F "$H/urltest.m" $OBJS -o "$O/urltest" -framework Foundation -framework CFNetwork -framework Security -lz -lsqlite3 || exit 1
+# CFN_OBJECTS=OUTDIR/o of framework/build.sh: our classes then use our C layer (streams, proxies), not the system's
+own=
+if [ -n "${CFN_OBJECTS:-}" ]; then
+	for o in "$CFN_OBJECTS"/*.o; do
+		[ -f "$H/../src/URL/$(basename "$o" .o).m" ] || own="$own $o"
+	done
+	own="$own -framework SystemConfiguration -lresolv"
+	# the proxy auto-configuration functions are looked for beside the program
+	mkdir -p "$O/Resources" && cp "$H/../../src/Resources/PACSupport.js" "$O/Resources/"
+fi
+clang $F "$H/urltest.m" $OBJS $own -o "$O/urltest" -framework Foundation -framework CFNetwork -framework Security -lz -lsqlite3 || exit 1
 SERVER=
 trap 'kill $SERVER 2>/dev/null' EXIT
 # a server of its own for each run (it counts the requests); sets PORT once it listens
 serve() {
 	: > "$O/server.port"
-	python3 -I "$H/httpserver.py" > "$O/server.port" 2> "$O/server.log" & SERVER=$!
+	python3 -I "$H/httpserver.py" "$O/cert.pem" "$O/key.pem" > "$O/server.port" 2> "$O/server.log" & SERVER=$!
 	i=0
 	while [ ! -s "$O/server.port" ]; do
 		i=$((i + 1)); [ $i -lt 240 ] || { echo "the test server did not start"; cat "$O/server.log"; exit 1; }
 		sleep 0.5
 	done
-	PORT=$(cat "$O/server.port")
+	read PORT TLSPORT PROXYPORT SOCKSPORT < "$O/server.port"
 }
 # a hung program ends, it does not hang the job
 limit() { perl -e 'alarm shift; exec @ARGV' 180 "$@"; }
 cd "$O" || exit 1
+# a certificate nobody trusts, for the servers of the tls and proxy sections
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=tls.example -addext "subjectAltName=DNS:tls.example,DNS:proxied.example,IP:127.0.0.1" \
+	-addext extendedKeyUsage=serverAuth -keyout key.pem -out cert.pem 2>openssl.log || { cat openssl.log; exit 1; }
 bad=0
-for s in ${*:-request response cookie storage stored session delegate cache cached}; do
+for s in ${*:-request response cookie storage stored session delegate cache cached tls proxy}; do
 	for w in system ours; do
 		# each in its own home, so that cookies and cache are those of this run ("stored" and "cached" read what the run before them wrote)
 		case $s in stored|cached) ;; *) HOMEDIR=$(mktemp -d "$O/home-$w.XXXXXX"); echo "$HOMEDIR" > home-$w.path ;; esac
 		HOMEDIR=$(cat home-$w.path); mkdir -p "$HOMEDIR/Library/Caches"
 		serve
-		CFFIXED_USER_HOME="$HOMEDIR" limit ./urltest $w $PORT $s > $s.$w 2> $s.$w.err; echo "exit $?" >> $s.$w
+		CFFIXED_USER_HOME="$HOMEDIR" limit ./urltest $w $PORT $s $TLSPORT $PROXYPORT $SOCKSPORT > $s.$w 2> $s.$w.err; echo "exit $?" >> $s.$w
 		kill $SERVER; wait $SERVER 2>/dev/null
 	done
 	n=$(diff $s.system $s.ours | grep -c "^[<>]")

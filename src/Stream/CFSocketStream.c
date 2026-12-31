@@ -5333,6 +5333,15 @@ _PerformCONNECTHandshake_NoLock(_CFSocketStreamContext* ctxt) {
 				CFHTTPMessageSetHeaderFieldValue(request, _kCFStreamHostHeader, name);
 				CFHTTPMessageSetHeaderFieldValue(request, _kCFStreamUserAgentHeader, _CFNetworkUserAgentString());
 			}
+			/* Modified for pearOS: an empty User-Agent among the additional headers means none (NSURLSession's CONNECT) */
+			{
+				CFStringRef agent = CFHTTPMessageCopyHeaderFieldValue(request, _kCFStreamUserAgentHeader);
+				if (agent) {
+					if (!CFStringGetLength(agent))
+						CFHTTPMessageSetHeaderFieldValue(request, _kCFStreamUserAgentHeader, NULL);
+					CFRelease(agent);
+				}
+			}
 			/* Modified for pearOS: macOS 26.7.2 asks to keep the connection */
 			CFHTTPMessageSetHeaderFieldValue(request, CFSTR("Connection"), CFSTR("keep-alive"));
 			CFHTTPMessageSetHeaderFieldValue(request, CFSTR("Proxy-Connection"), CFSTR("keep-alive"));

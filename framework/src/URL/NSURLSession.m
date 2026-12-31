@@ -5,6 +5,7 @@
  */
 #import "URLInternal.h"
 #import <CFNetwork/CFNetwork.h>
+#import <Security/Security.h>
 #import <Security/SecureTransport.h>
 #include <zlib.h>
 #include <unistd.h>
@@ -158,7 +159,20 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	int64_t _received, _sent, _expectedReceive, _expectedSend;
 	_Atomic(int) _state, _cancelled;
 	BOOL _started;
+	/* of the failure, for the error's user info */
+	int _streamDomain, _streamError;
+	id _trust;	/* SecTrustRef */
+	NSString *_name;	/* "LocalDataTask <UUID>.<n>" */
 }
+@end
+
+/* the sender of the challenges a delegate is given; answers come through the completion handler */
+@interface CFNChallengeSender : NSObject <NSURLAuthenticationChallengeSender>
+@end
+@implementation CFNChallengeSender
+- (void)useCredential:(NSURLCredential *)c forAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch {}
+- (void)continueWithoutCredentialForAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch {}
+- (void)cancelAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch {}
 @end
 
 @interface NSURLSession (CFNTasks)
@@ -226,6 +240,20 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 
 - (NSError *)_cfnError:(NSInteger)code
 {
+	NSMutableDictionary *info = [NSMutableDictionary dictionary];
+	if (_streamError) {
+		info[@"_kCFStreamErrorDomainKey"] = @(_streamDomain);
+		info[@"_kCFStreamErrorCodeKey"] = @(_streamError);
+	}
+	NSString *task = _name;
+	if (task) {
+		info[@"_NSURLErrorFailingURLSessionTaskErrorKey"] = task;
+		info[@"_NSURLErrorRelatedURLSessionTaskErrorKey"] = @[task];
+	}
+	/* a proxy that cannot be reached or that refuses the tunnel: CFNetwork's own error, without URL or text */
+	if (code == CFN_HTTP_PROXY_FAILURE || code == CFN_HTTPS_PROXY_FAILURE)
+		return [NSError errorWithDomain:(__bridge NSString *)kCFErrorDomainCFNetwork code:code userInfo:info];
+
 	static NSDictionary *messages;
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
@@ -233,32 +261,98 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 			@(NSURLErrorCannotFindHost): @"A server with the specified hostname could not be found.", @(NSURLErrorCannotConnectToHost): @"Could not connect to the server.",
 			@(NSURLErrorNetworkConnectionLost): @"The network connection was lost.", @(NSURLErrorHTTPTooManyRedirects): @"too many HTTP redirects",
 			@(NSURLErrorResourceUnavailable): @"resource unavailable", @(NSURLErrorBadServerResponse): @"There was a problem communicating with the secure server.",
-			@(NSURLErrorSecureConnectionFailed): @"An SSL error has occurred and a secure connection to the server cannot be made.",
-			@(NSURLErrorServerCertificateUntrusted): @"The certificate for this server is invalid."};
+			@(NSURLErrorSecureConnectionFailed): @"A TLS error caused the secure connection to fail."};
 	});
 	NSURL *url = _current.URL;
-	NSMutableDictionary *info = [NSMutableDictionary dictionary];
 	if (url) {
 		info[NSURLErrorFailingURLErrorKey] = url;
 		info[NSURLErrorFailingURLStringErrorKey] = url.absoluteString;
 	}
 	if (messages[@(code)])
 		info[NSLocalizedDescriptionKey] = messages[@(code)];
+	if (code == NSURLErrorServerCertificateUntrusted) {
+		info[NSLocalizedDescriptionKey] = [NSString stringWithFormat:@"The certificate for this server is invalid. You might be connecting to a server that is pretending to be \u201c%@\u201d which could put your confidential information at risk.", url.host];
+		info[NSLocalizedRecoverySuggestionErrorKey] = @"Would you like to connect to the server anyway?";
+		info[@"NSErrorClientCertificateStateKey"] = @0;
+		if (_trust) {
+			SecTrustRef trust = (__bridge SecTrustRef)_trust;
+			NSMutableArray *chain = [NSMutableArray array];
+			for (CFIndex i = 0; i < SecTrustGetCertificateCount(trust); i++)
+				[chain addObject:(__bridge id)SecTrustGetCertificateAtIndex(trust, i)];
+			info[NSURLErrorFailingURLPeerTrustErrorKey] = _trust;
+			info[@"NSErrorPeerCertificateChainKey"] = chain;
+		}
+	}
+	if (code != NSURLErrorCancelled) {
+		NSMutableDictionary *under = [NSMutableDictionary dictionary];
+		under[@"_kCFStreamErrorDomainKey"] = info[@"_kCFStreamErrorDomainKey"];
+		under[@"_kCFStreamErrorCodeKey"] = info[@"_kCFStreamErrorCodeKey"];
+		info[NSUnderlyingErrorKey] = [NSError errorWithDomain:(__bridge NSString *)kCFErrorDomainCFNetwork code:code userInfo:under];
+	}
 	return [NSError errorWithDomain:NSURLErrorDomain code:code userInfo:info];
 }
 
-static NSInteger streamCode(CFStreamError e, BOOL connected)
+- (NSInteger)_cfnStreamCode:(CFStreamError)e connected:(BOOL)connected
 {
-	if (e.domain == kCFStreamErrorDomainSSL) {
-		if (e.error == errSSLXCertChainInvalid || e.error == errSSLBadCert || e.error == errSSLUnknownRootCert || e.error == errSSLNoRootCert || e.error == errSSLCertExpired)
-			return NSURLErrorServerCertificateUntrusted;
+	_streamDomain = (int)e.domain;
+	_streamError = e.error;
+	if (e.domain == kCFStreamErrorDomainSSL)
 		return NSURLErrorSecureConnectionFailed;
-	}
-	if (e.domain == kCFStreamErrorDomainNetDB || e.domain == 12 /* net services */)
+	if (e.domain == kCFStreamErrorDomainNetDB || e.domain == 12 /* net services */) {
+		_streamDomain = 12;	/* what NSURLSession says: kCFHostErrorUnknown */
+		_streamError = 8;
 		return NSURLErrorCannotFindHost;
+	}
 	if (e.domain == kCFStreamErrorDomainPOSIX && e.error == ETIMEDOUT)
 		return NSURLErrorTimedOut;
 	return connected ? NSURLErrorNetworkConnectionLost : NSURLErrorCannotConnectToHost;
+}
+
+/* 0 when the server's certificates are accepted, by the delegate or by the system; else the NSURLError */
+- (NSInteger)_cfnCheck:(SecTrustRef)trust host:(NSString *)host port:(NSInteger)port
+{
+	SecPolicyRef policy = SecPolicyCreateSSL(true, (__bridge CFStringRef)host);
+	SecTrustSetPolicies(trust, policy);
+	CFRelease(policy);
+
+	NSURLSession *session = _session;
+	id delegate = session->_delegate;
+	BOOL bySession = [delegate respondsToSelector:@selector(URLSession:didReceiveChallenge:completionHandler:)];
+	if (bySession || [delegate respondsToSelector:@selector(URLSession:task:didReceiveChallenge:completionHandler:)]) {
+		NSURLProtectionSpace *space = [[NSURLProtectionSpace alloc] initWithHost:host port:port protocol:NSURLProtectionSpaceHTTPS realm:nil authenticationMethod:NSURLAuthenticationMethodServerTrust];
+		[space _cfnSetServerTrust:trust];
+		NSURLAuthenticationChallenge *challenge = [[NSURLAuthenticationChallenge alloc] initWithProtectionSpace:space proposedCredential:nil previousFailureCount:0
+			failureResponse:nil error:nil sender:[CFNChallengeSender new]];
+		__block NSURLSessionAuthChallengeDisposition disposition = NSURLSessionAuthChallengePerformDefaultHandling;
+		__block NSURLCredential *credential = nil;
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		void (^answer)(NSURLSessionAuthChallengeDisposition, NSURLCredential *) = ^(NSURLSessionAuthChallengeDisposition d, NSURLCredential *c) {
+			disposition = d;
+			credential = c;
+			dispatch_semaphore_signal(done);
+		};
+		[session->_queue addOperationWithBlock:^{
+			if (bySession)
+				[delegate URLSession:session didReceiveChallenge:challenge completionHandler:answer];
+			else
+				[delegate URLSession:session task:self didReceiveChallenge:challenge completionHandler:answer];
+		}];
+		dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+		if (disposition == NSURLSessionAuthChallengeCancelAuthenticationChallenge)
+			return NSURLErrorCancelled;
+		if (disposition == NSURLSessionAuthChallengeUseCredential && credential)
+			return 0;
+	}
+	CFErrorRef error = NULL;
+	if (SecTrustEvaluateWithError(trust, &error))
+		return 0;
+	CFIndex why = error ? CFErrorGetCode(error) : 0;
+	if (error)
+		CFRelease(error);
+	_streamDomain = kCFStreamErrorDomainSSL;
+	_streamError = why == errSecCertificateExpired ? errSSLCertExpired : why == errSecHostNameMismatch ? errSSLHostNameMismatch : errSSLXCertChainInvalid;
+	_trust = (__bridge id)trust;
+	return NSURLErrorServerCertificateUntrusted;
 }
 
 /* ---- one request on one connection ---- */
@@ -287,7 +381,7 @@ typedef struct {
 	while (n) {
 		CFStreamStatus s = CFWriteStreamGetStatus(c->out);
 		if (s == kCFStreamStatusError)
-			return streamCode(CFWriteStreamGetError(c->out), c->connected);
+			return [self _cfnStreamCode:CFWriteStreamGetError(c->out) connected:c->connected];
 		if (s == kCFStreamStatusClosed)
 			return NSURLErrorNetworkConnectionLost;
 		if (!CFWriteStreamCanAcceptBytes(c->out)) {
@@ -298,7 +392,7 @@ typedef struct {
 		}
 		CFIndex w = CFWriteStreamWrite(c->out, p, n);
 		if (w <= 0)
-			return streamCode(CFWriteStreamGetError(c->out), c->connected);
+			return [self _cfnStreamCode:CFWriteStreamGetError(c->out) connected:c->connected];
 		c->connected = YES;
 		c->last = CFAbsoluteTimeGetCurrent();
 		p += w;
@@ -313,7 +407,7 @@ typedef struct {
 	for (;;) {
 		CFStreamStatus s = CFReadStreamGetStatus(c->in);
 		if (s == kCFStreamStatusError)
-			return streamCode(CFReadStreamGetError(c->in), c->connected);
+			return [self _cfnStreamCode:CFReadStreamGetError(c->in) connected:c->connected];
 		if (s == kCFStreamStatusAtEnd || s == kCFStreamStatusClosed) {
 			*end = YES;
 			return 0;
@@ -322,7 +416,7 @@ typedef struct {
 			uint8_t buf[32768];
 			CFIndex r = CFReadStreamRead(c->in, buf, sizeof(buf));
 			if (r < 0)
-				return streamCode(CFReadStreamGetError(c->in), c->connected);
+				return [self _cfnStreamCode:CFReadStreamGetError(c->in) connected:c->connected];
 			if (r == 0)
 				*end = YES;
 			else
@@ -336,6 +430,13 @@ typedef struct {
 	}
 }
 
+static void pacDone(void *info, CFArrayRef proxies, CFErrorRef error)
+{
+	NSArray *__strong *result = (NSArray *__strong *)info;
+	*result = proxies ? [(__bridge NSArray *)proxies copy] : @[];
+}
+
+/* the proxy to use, or nil for none */
 - (NSDictionary *)_cfnProxyFor:(NSURL *)url
 {
 	NSDictionary *settings = _session->_configuration->_proxies;
@@ -346,7 +447,23 @@ typedef struct {
 	NSArray *list = CFBridgingRelease(CFNetworkCopyProxiesForURL((__bridge CFURLRef)url, (__bridge CFDictionaryRef)settings));
 	NSDictionary *p = list.firstObject;
 	NSString *type = p[(__bridge id)kCFProxyTypeKey];
-	if ([type isEqual:(__bridge id)kCFProxyTypeHTTP] || [type isEqual:(__bridge id)kCFProxyTypeHTTPS])
+	if ([type isEqual:(__bridge id)kCFProxyTypeAutoConfigurationURL] || [type isEqual:(__bridge id)kCFProxyTypeAutoConfigurationJavaScript]) {
+		NSArray *found = nil;
+		CFStreamClientContext context = { 0, &found, NULL, NULL, NULL };
+		CFRunLoopSourceRef source = [type isEqual:(__bridge id)kCFProxyTypeAutoConfigurationURL]
+			? CFNetworkExecuteProxyAutoConfigurationURL((__bridge CFURLRef)p[(__bridge id)kCFProxyAutoConfigurationURLKey], (__bridge CFURLRef)url, pacDone, &context)
+			: CFNetworkExecuteProxyAutoConfigurationScript((__bridge CFStringRef)p[(__bridge id)kCFProxyAutoConfigurationJavaScriptKey], (__bridge CFURLRef)url, pacDone, &context);
+		if (!source)
+			return nil;
+		CFStringRef mode = CFSTR("com.apple.CFNetwork.pac");
+		CFRunLoopAddSource(CFRunLoopGetCurrent(), source, mode);
+		for (CFAbsoluteTime end = CFAbsoluteTimeGetCurrent() + 30; !found && !_cancelled && CFAbsoluteTimeGetCurrent() < end; )
+			CFRunLoopRunInMode(mode, 0.05, true);
+		CFRunLoopSourceInvalidate(source);
+		p = found.firstObject;
+		type = p[(__bridge id)kCFProxyTypeKey];
+	}
+	if ([type isEqual:(__bridge id)kCFProxyTypeHTTP] || [type isEqual:(__bridge id)kCFProxyTypeHTTPS] || [type isEqual:(__bridge id)kCFProxyTypeSOCKS])
 		return p;
 	return nil;
 }
@@ -381,6 +498,8 @@ typedef struct {
 	ifMissing(@"Accept-Language", [NSLocale.preferredLanguages.firstObject lowercaseString] ?: @"en");
 	ifMissing(@"Accept-Encoding", @"gzip, deflate");
 	ifMissing(@"Connection", @"keep-alive");
+	if (absolute)
+		ifMissing(@"Proxy-Connection", @"keep-alive");
 	NSString *method = q.HTTPMethod.uppercaseString;
 	if (body.length)
 		ifMissing(@"Content-Type", @"application/x-www-form-urlencoded");
@@ -458,31 +577,67 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 	BOOL tls = [scheme isEqual:@"https"];
 	UInt32 port = url.port ? url.port.unsignedIntValue : tls ? 443 : 80;
 	NSDictionary *proxy = [self _cfnProxyFor:url];
-	BOOL absolute = proxy && !tls;
+	BOOL socks = [proxy[(__bridge id)kCFProxyTypeKey] isEqual:(__bridge id)kCFProxyTypeSOCKS];
+	BOOL absolute = proxy && !socks && !tls;
+	NSString *proxyHost = proxy[(__bridge id)kCFProxyHostNameKey];
+	NSNumber *proxyPort = proxy[(__bridge id)kCFProxyPortNumberKey];
+	/* what a failure to get through an HTTP proxy is called */
+	NSInteger proxyFailure = !proxy || socks ? 0 : tls ? CFN_HTTPS_PROXY_FAILURE : CFN_HTTP_PROXY_FAILURE;
+	int proxyStream = tls ? -2096 : -2094;	/* kCFStreamErrorHTTPSProxy..., under domain 4 */
 	NSString *host = url.host;
+	_streamDomain = _streamError = 0;
+	_trust = nil;
 	Connection c = { .timeout = q.timeoutInterval, .last = CFAbsoluteTimeGetCurrent() };
 	/* a request without a time-out of its own takes the session's */
 	if (c.timeout == 60)
 		c.timeout = _session->_configuration->_requestTimeout;
 	if (absolute)
-		CFStreamCreatePairWithSocketToHost(NULL, (__bridge CFStringRef)proxy[(__bridge id)kCFProxyHostNameKey], [proxy[(__bridge id)kCFProxyPortNumberKey] unsignedIntValue], &c.in, &c.out);
+		CFStreamCreatePairWithSocketToHost(NULL, (__bridge CFStringRef)proxyHost, proxyPort.unsignedIntValue, &c.in, &c.out);
 	else
 		CFStreamCreatePairWithSocketToHost(NULL, (__bridge CFStringRef)host, port, &c.in, &c.out);
 	if (!c.in || !c.out)
 		return NSURLErrorCannotConnectToHost;
 	CFReadStreamSetProperty(c.in, kCFStreamPropertyShouldCloseNativeSocket, kCFBooleanTrue);
+	if (socks) {
+		NSDictionary *d = @{(__bridge id)kCFStreamPropertySOCKSProxyHost: proxyHost, (__bridge id)kCFStreamPropertySOCKSProxyPort: proxyPort};
+		CFReadStreamSetProperty(c.in, kCFStreamPropertySOCKSProxy, (__bridge CFTypeRef)d);
+	}
 	if (tls) {
-		if (proxy) {
-			NSDictionary *d = @{(__bridge id)kCFStreamPropertyHTTPSProxyHost: proxy[(__bridge id)kCFProxyHostNameKey], (__bridge id)kCFStreamPropertyHTTPSProxyPort: proxy[(__bridge id)kCFProxyPortNumberKey]};
-			CFReadStreamSetProperty(c.in, kCFStreamPropertyHTTPProxy, (__bridge CFTypeRef)d);
+		if (proxy && !socks) {
+			/* macOS 26.7.2 sends no User-Agent with CONNECT: an empty value takes it out */
+			NSDictionary *d = @{(__bridge id)kCFStreamPropertyCONNECTProxyHost: proxyHost, (__bridge id)kCFStreamPropertyCONNECTProxyPort: proxyPort,
+				(__bridge id)kCFStreamPropertyCONNECTAdditionalHeaders: @{@"Host": host, @"User-Agent": @""}};
+			CFReadStreamSetProperty(c.in, kCFStreamPropertyCONNECTProxy, (__bridge CFTypeRef)d);
 		}
-		NSDictionary *ssl = @{(__bridge id)kCFStreamSSLPeerName: host};
+		/* the certificates are checked here, after the handshake and before anything is sent: a delegate has a word */
+		NSDictionary *ssl = @{(__bridge id)kCFStreamSSLPeerName: host, (__bridge id)kCFStreamSSLValidatesCertificateChain: @NO};
 		CFReadStreamSetProperty(c.in, kCFStreamPropertySSLSettings, (__bridge CFTypeRef)ssl);
 	}
 	NSInteger error = 0;
 	if (!CFReadStreamOpen(c.in) || !CFWriteStreamOpen(c.out)) {
-		error = streamCode(CFReadStreamGetError(c.in), NO);
+		error = [self _cfnStreamCode:CFReadStreamGetError(c.in) connected:NO];
 		goto out;
+	}
+	if (tls) {
+		while (!CFWriteStreamCanAcceptBytes(c.out)) {
+			CFStreamStatus s = CFWriteStreamGetStatus(c.out);
+			if (s == kCFStreamStatusError || s == kCFStreamStatusClosed || s == kCFStreamStatusAtEnd) {
+				error = [self _cfnStreamCode:CFWriteStreamGetError(c.out) connected:NO];
+				goto out;
+			}
+			if ((error = [self _cfnWait:&c]))
+				goto out;
+		}
+		CFTypeRef trust = CFReadStreamCopyProperty(c.in, kCFStreamPropertySSLPeerTrust);
+		if (!trust) {
+			error = NSURLErrorSecureConnectionFailed;
+			goto out;
+		}
+		error = [self _cfnCheck:(SecTrustRef)trust host:host port:port];
+		CFRelease(trust);
+		if (error)
+			goto out;
+		c.last = CFAbsoluteTimeGetCurrent();
 	}
 	{
 		NSData *head = [self _cfnHead:q body:body proxy:absolute];
@@ -581,6 +736,12 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 			[*response _cfnSetExpectedContentLength:decoded.length];
 	}
 out:
+	/* nothing came back through the proxy */
+	if (proxyFailure && error && !c.connected && (error == NSURLErrorCannotConnectToHost || error == NSURLErrorSecureConnectionFailed || error == NSURLErrorNetworkConnectionLost)) {
+		error = proxyFailure;
+		_streamDomain = 4;
+		_streamError = proxyStream;
+	}
 	CFReadStreamClose(c.in);
 	CFWriteStreamClose(c.out);
 	CFRelease(c.in);
@@ -835,6 +996,8 @@ static NSURLSession *sharedSession;
 		if (_invalid)
 			[NSException raise:NSGenericException format:@"Task created in a session that has been invalidated"];
 		t->_identifier = ++_next;
+		t->_name = [NSString stringWithFormat:@"%@ <%@>.<%lu>", kind == KIND_UPLOAD ? @"LocalUploadTask" : kind == KIND_DOWNLOAD ? @"LocalDownloadTask" : @"LocalDataTask",
+			NSUUID.UUID.UUIDString, (unsigned long)t->_identifier];
 		[_tasks addObject:t];
 	}
 	return t;

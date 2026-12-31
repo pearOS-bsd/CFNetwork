@@ -352,15 +352,179 @@ static void cached(void)
 	P(@"disk used %d", k.currentDiskUsage > 0);
 }
 
+/* ---- TLS and proxies */
+static int tlsPort, proxyPort, socksPort;
+
+static NSString *portless(NSString *s)
+{
+	s = [s stringByReplacingOccurrencesOfString:base withString:@"BASE"];
+	int ports[] = { tlsPort, proxyPort, socksPort };
+	NSString *names[] = { @"TLSPORT", @"PROXYPORT", @"SOCKSPORT" };
+	for (int i = 0; i < 3; i++)
+		if (ports[i]) s = [s stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"%d", ports[i]] withString:names[i]];
+	return s;
+}
+
+static void errDetail(NSError *e)
+{
+	if (!e) { P(@"error none"); return; }
+	P(@"error %@ %ld", e.domain, (long)e.code);
+	/* _NSURLErrorNWPathKey is Network.framework's description of the path: not ours */
+	NSMutableArray *keys = [[e.userInfo.allKeys sortedArrayUsingSelector:@selector(compare:)] mutableCopy];
+	[keys removeObject:@"_NSURLErrorNWPathKey"];
+	P(@"  keys %@", [keys componentsJoinedByString:@" "]);
+	P(@"  says %@ / %@", e.localizedDescription, e.localizedRecoverySuggestion);
+	P(@"  url %@", portless([e.userInfo[NSURLErrorFailingURLStringErrorKey] description] ?: @"-"));
+	/* macOS 26.7.2 gives -9813 for some untrusted certificates and -9807 for others, with the same SecTrust answers */
+	int code = [e.userInfo[@"_kCFStreamErrorCodeKey"] intValue];
+	P(@"  stream %@ %d trust %d", e.userInfo[@"_kCFStreamErrorDomainKey"], code == -9813 ? -9807 : code, e.userInfo[NSURLErrorFailingURLPeerTrustErrorKey] != nil);
+	NSError *u = e.userInfo[NSUnderlyingErrorKey];
+	if (u) P(@"  under %@ %ld", u.domain, (long)u.code);
+}
+
+@interface Challenged : NSObject <NSURLSessionDataDelegate>
+@property (strong) dispatch_semaphore_t done;
+@property int disposition;	/* of the challenge; -1 = use the server's trust */
+@end
+
+@implementation Challenged
+- (void)answer:(NSURLAuthenticationChallenge *)ch from:(NSString *)who with:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))h
+{
+	NSURLProtectionSpace *p = ch.protectionSpace;
+	P(@"%@ challenge %@ host %@ port %@ protocol %@ realm %@ proxy %d %@ secure %d", who, p.authenticationMethod, p.host, portless([NSString stringWithFormat:@"%ld", (long)p.port]),
+		p.protocol, p.realm, p.isProxy, p.proxyType, p.receivesCredentialSecurely);
+	P(@"  failures %ld proposed %d response %d error %d sender %d trust %d names %lu", (long)ch.previousFailureCount, ch.proposedCredential != nil, ch.failureResponse != nil, ch.error != nil,
+		ch.sender != nil, p.serverTrust != NULL, (unsigned long)p.distinguishedNames.count);
+	if (self.disposition >= 0) { h(self.disposition, nil); return; }
+	NSURLCredential *c = [C(@"NSURLCredential") credentialForTrust:p.serverTrust];
+	P(@"  credential %d user %@ persistence %lu password %d identity %d", c != nil, c.user, (unsigned long)c.persistence, c.hasPassword, c.identity != NULL);
+	h(NSURLSessionAuthChallengeUseCredential, c);
+}
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e
+{
+	errDetail(e);
+	if (t.response) P(@"status %ld", (long)((NSHTTPURLResponse *)t.response).statusCode);
+	dispatch_semaphore_signal(self.done);
+}
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveData:(NSData *)d { P(@"data [%@]", portless([[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding])); }
+@end
+
+@interface SessionChallenged : Challenged
+@end
+@implementation SessionChallenged
+- (void)URLSession:(NSURLSession *)s didReceiveChallenge:(NSURLAuthenticationChallenge *)c completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))h
+{
+	[self answer:c from:@"session" with:h];
+}
+@end
+
+@interface TaskChallenged : Challenged
+@end
+@implementation TaskChallenged
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didReceiveChallenge:(NSURLAuthenticationChallenge *)c completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))h
+{
+	[self answer:c from:@"task" with:h];
+}
+@end
+
+@interface BothChallenged : SessionChallenged
+@end
+@implementation BothChallenged
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didReceiveChallenge:(NSURLAuthenticationChallenge *)c completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))h
+{
+	[self answer:c from:@"task" with:h];
+}
+@end
+
+static void challenged(Class who, int disposition, NSDictionary *proxies, NSString *url)
+{
+	Challenged *d = [who new];
+	d.done = dispatch_semaphore_create(0);
+	d.disposition = disposition;
+	NSURLSessionConfiguration *c = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+	if (proxies) c.connectionProxyDictionary = proxies;
+	c.timeoutIntervalForRequest = 20;
+	NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:c delegate:d delegateQueue:nil];
+	P(@"== %@ %d %@", NSStringFromClass(who), disposition, portless(url));
+	[[s dataTaskWithURL:U(url)] resume];
+	dispatch_semaphore_wait(d.done, DISPATCH_TIME_FOREVER);
+	[s finishTasksAndInvalidate];
+}
+
+static void plain(NSDictionary *proxies, NSString *url)
+{
+	NSURLSessionConfiguration *c = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+	if (proxies) c.connectionProxyDictionary = proxies;
+	c.timeoutIntervalForRequest = 20;
+	NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:c];
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	P(@"== %@", portless(url));
+	[[s dataTaskWithURL:U(url) completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+		errDetail(e);
+		if (r) P(@"status %ld", (long)((NSHTTPURLResponse *)r).statusCode);
+		if (d) P(@"data [%@]", portless(d.length > 300 ? [NSString stringWithFormat:@"%d or more bytes", 300] : [[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding]));
+		dispatch_semaphore_signal(done);
+	}] resume];
+	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+	[s finishTasksAndInvalidate];
+}
+
+static void tls(void)
+{
+	NSString *local = [NSString stringWithFormat:@"https://127.0.0.1:%d/hello", tlsPort];
+	plain(nil, local);
+	challenged([SessionChallenged class], -1, nil, local);
+	challenged([SessionChallenged class], NSURLSessionAuthChallengePerformDefaultHandling, nil, local);
+	challenged([SessionChallenged class], NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil, local);
+	challenged([SessionChallenged class], NSURLSessionAuthChallengeRejectProtectionSpace, nil, local);
+	challenged([TaskChallenged class], -1, nil, local);
+	challenged([BothChallenged class], -1, nil, local);
+	challenged([BothChallenged class], NSURLSessionAuthChallengePerformDefaultHandling, nil, local);
+}
+
+/* real servers: needs the network, and badssl.com does not always answer, so not in the default run */
+static void public(void)
+{
+	for (NSString *h in @[@"https://www.apple.com/robots.txt", @"https://expired.badssl.com/", @"https://wrong.host.badssl.com/", @"https://self-signed.badssl.com/", @"https://untrusted-root.badssl.com/"])
+		plain(nil, h);
+	challenged([SessionChallenged class], NSURLSessionAuthChallengePerformDefaultHandling, nil, @"https://www.apple.com/robots.txt");
+}
+
+static void proxy(void)
+{
+	NSDictionary *http = @{@"HTTPEnable": @1, @"HTTPProxy": @"127.0.0.1", @"HTTPPort": @(proxyPort)};
+	NSDictionary *https = @{@"HTTPSEnable": @1, @"HTTPSProxy": @"127.0.0.1", @"HTTPSPort": @(proxyPort)};
+	NSDictionary *socks = @{@"SOCKSEnable": @1, @"SOCKSProxy": @"127.0.0.1", @"SOCKSPort": @(socksPort)};
+	NSDictionary *pac = @{@"ProxyAutoConfigEnable": @1, @"ProxyAutoConfigURLString": [base stringByAppendingString:@"/proxy.pac"]};
+	plain(http, @"http://proxied.example/a%20b?c=1");
+	plain(http, @"http://proxied.example:8099/x");
+	plain(@{@"HTTPEnable": @1, @"HTTPProxy": @"127.0.0.1", @"HTTPPort": @(proxyPort), @"ExceptionsList": @[@"*.example"]}, @"http://no-such-host.invalid.example/");
+	plain(@{@"HTTPEnable": @0, @"HTTPProxy": @"127.0.0.1", @"HTTPPort": @(proxyPort)}, @"http://no-such-host.invalid/");
+	plain(@{@"HTTPEnable": @1, @"HTTPProxy": @"127.0.0.1", @"HTTPPort": @1}, @"http://proxied.example/");
+	plain(@{}, @"/hello");
+	challenged([SessionChallenged class], -1, https, @"https://proxied.example/hello");
+	plain(nil, @"/lastconnect");
+	plain(https, @"https://proxied.example/hello");
+	plain(https, @"https://refused.example/");
+	plain(@{@"HTTPSEnable": @1, @"HTTPSProxy": @"127.0.0.1", @"HTTPSPort": @1}, @"https://proxied.example/");
+	plain(socks, @"http://proxied.example/hello");
+	plain(nil, @"/socks");
+	challenged([SessionChallenged class], -1, socks, @"https://proxied.example/hello");
+	plain(nil, @"/socks");
+	plain(pac, @"http://proxied.example/pac");
+	plain(pac, @"http://direct.example.invalid/");
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
-		if (argc < 4) { fprintf(stderr, "usage: urltest system|ours PORT SECTION\n"); return 2; }
+		if (argc < 4) { fprintf(stderr, "usage: urltest system|ours PORT SECTION [TLSPORT PROXYPORT SOCKSPORT]\n"); return 2; }
+		if (argc >= 7) { tlsPort = atoi(argv[4]); proxyPort = atoi(argv[5]); socksPort = atoi(argv[6]); }
 		setvbuf(stdout, NULL, _IOLBF, 0);
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

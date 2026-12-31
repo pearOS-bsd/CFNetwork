@@ -24,3 +24,15 @@ NSString *CFNCanonicalHeader(NSString *name);
 @interface NSURLCache (CFNInternal)
 - (void)_cfnFlush;
 @end
+
+/* the certificate check of a server's challenge */
+@interface NSURLProtectionSpace (CFNInternal)
+- (void)_cfnSetServerTrust:(SecTrustRef)trust;
+@end
+
+/* CFStreamPriv: the HTTP CONNECT tunnel of a socket stream */
+extern const CFStringRef kCFStreamPropertyCONNECTProxy, kCFStreamPropertyCONNECTProxyHost, kCFStreamPropertyCONNECTProxyPort, kCFStreamPropertyCONNECTAdditionalHeaders,
+	kCFStreamPropertyCONNECTResponse;
+extern const CFStringRef kCFStreamPropertySSLPeerTrust;
+/* kCFErrorHTTPProxyConnectionFailure and kCFErrorHTTPSProxyConnectionFailure of CFNetworkErrors.h */
+enum { CFN_HTTP_PROXY_FAILURE = 306, CFN_HTTPS_PROXY_FAILURE = 310 };
