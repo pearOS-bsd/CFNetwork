@@ -8,7 +8,9 @@ R=/tmp/urltest.$$
 cd "$O" || exit 1
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=tls.example -addext "subjectAltName=DNS:tls.example,DNS:proxied.example,IP:127.0.0.1" \
 	-addext extendedKeyUsage=serverAuth -keyout key.pem -out cert.pem 2>openssl.log || { cat openssl.log; exit 1; }
-tar -cf - urltest $([ -d Resources ] && echo Resources) | $SSH "mkdir -p $R && tar -xf - -C $R" || exit 1
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=client -addext extendedKeyUsage=clientAuth -keyout client.key -out client.pem 2>>openssl.log &&
+	openssl pkcs12 -export -inkey client.key -in client.pem -passout pass:pw -out client.p12 2>>openssl.log || { cat openssl.log; exit 1; }
+tar -cf - client.p12 urltest $([ -d Resources ] && echo Resources) | $SSH "mkdir -p $R && tar -xf - -C $R" || exit 1
 SERVER=
 trap 'kill $SERVER 2>/dev/null; $SSH "rm -rf $R" < /dev/null' EXIT
 serve() {
@@ -24,11 +26,15 @@ serve() {
 # run IMPLEMENTATION HOME SECTION: the program on the machine under test
 run() {
 	L=; for p in $PORT $TLSPORT $PROXYPORT $SOCKSPORT; do L="$L -R $p:127.0.0.1:$p"; done
+	if [ "$3" = cert ]; then
+		# its two servers
+		for p in $(python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:$PORT/certports').read().decode())"); do L="$L -R $p:127.0.0.1:$p"; done
+	fi
 	$SSH_PROG $L $SSH_REST "mkdir -p $R/$2/Library/Caches && cd $R && CFFIXED_USER_HOME=$R/$2 timeout 180 ./urltest $1 $PORT $3 $TLSPORT $PROXYPORT $SOCKSPORT; echo exit \$?" < /dev/null
 }
 SSH_PROG=${SSH%% *}; SSH_REST=${SSH#* }; [ "$SSH_REST" = "$SSH" ] && SSH_REST=
 bad=0; n=0
-for s in ${*:-request response cookie storage stored session delegate cache cached tls proxy}; do
+for s in ${*:-request response cookie storage stored session delegate cache cached tls proxy auth cert}; do
 	for w in system ours; do
 		case $s in stored|cached) ;; *) n=$((n + 1)); eval home_$w=home-$w.$n ;; esac
 		eval h=\$home_$w

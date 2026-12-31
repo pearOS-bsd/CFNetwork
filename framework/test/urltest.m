@@ -353,14 +353,15 @@ static void cached(void)
 }
 
 /* ---- TLS and proxies */
+static int certPorts[2];
 static int tlsPort, proxyPort, socksPort;
 
 static NSString *portless(NSString *s)
 {
 	s = [s stringByReplacingOccurrencesOfString:base withString:@"BASE"];
-	int ports[] = { tlsPort, proxyPort, socksPort, [[base componentsSeparatedByString:@":"].lastObject intValue] };
-	NSString *names[] = { @"TLSPORT", @"PROXYPORT", @"SOCKSPORT", @"PORT" };
-	for (int i = 0; i < 4; i++)
+	int ports[] = { tlsPort, proxyPort, socksPort, [[base componentsSeparatedByString:@":"].lastObject intValue], certPorts[0], certPorts[1] };
+	NSString *names[] = { @"TLSPORT", @"PROXYPORT", @"SOCKSPORT", @"PORT", @"CERTPORT", @"MUSTPORT" };
+	for (int i = 0; i < 6; i++)
 		if (ports[i]) s = [s stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"%d", ports[i]] withString:names[i]];
 	return s;
 }
@@ -725,6 +726,57 @@ static void auth(void)
 	authlog();
 }
 
+/* ---- client certificates */
+@interface Certified : Asked
+@end
+@implementation Certified
+- (void)URLSession:(NSURLSession *)s didReceiveChallenge:(NSURLAuthenticationChallenge *)c completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))h
+{
+	NSURLProtectionSpace *p = c.protectionSpace;
+	if ([p.authenticationMethod isEqual:NSURLAuthenticationMethodServerTrust]) { h(NSURLSessionAuthChallengeUseCredential, [C(@"NSURLCredential") credentialForTrust:p.serverTrust]); return; }
+	P(@"session challenge %@ host %@ protocol %@ realm %@ proxy %d secure %d failures %ld proposed %d response %d error %d names %lu", p.authenticationMethod, p.host, p.protocol, p.realm,
+		p.isProxy, p.receivesCredentialSecurely, (long)c.previousFailureCount, c.proposedCredential != nil, c.failureResponse != nil, c.error != nil, (unsigned long)p.distinguishedNames.count);
+	NSString *a = self.next < self.answers.count ? self.answers[self.next++] : @"default";
+	if ([a isEqual:@"default"]) h(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+	else if ([a isEqual:@"cancel"]) h(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+	else if ([a isEqual:@"reject"]) h(NSURLSessionAuthChallengeRejectProtectionSpace, nil);
+	else if ([a isEqual:@"nil"]) h(NSURLSessionAuthChallengeUseCredential, nil);
+	else {
+		NSData *p12 = [NSData dataWithContentsOfFile:@"client.p12"];
+		CFArrayRef items = NULL;
+		OSStatus st = SecPKCS12Import((__bridge CFDataRef)p12, (__bridge CFDictionaryRef)@{(__bridge id)kSecImportExportPassphrase: @"pw", @"memory": @YES}, &items);
+		NSDictionary *one = [(__bridge_transfer NSArray *)items firstObject];
+		SecIdentityRef identity = (__bridge SecIdentityRef)one[(__bridge id)kSecImportItemIdentity];
+		if (st || !identity) P(@"no identity %d", (int)st);
+		NSURLCredential *cred = [C(@"NSURLCredential") credentialWithIdentity:identity certificates:nil persistence:NSURLCredentialPersistenceForSession];
+		P(@"credential identity %d user %@ persistence %lu certificates %lu", cred.identity != NULL, cred.user, (unsigned long)cred.persistence, (unsigned long)cred.certificates.count);
+		h(NSURLSessionAuthChallengeUseCredential, cred);
+	}
+}
+@end
+
+static void cert(void)
+{
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	[[[C(@"NSURLSession") sharedSession] dataTaskWithURL:U(@"/certports") completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+		sscanf([[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding].UTF8String, "%d %d", &certPorts[0], &certPorts[1]);
+		dispatch_semaphore_signal(done);
+	}] resume];
+	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+	for (int i = 0; i < 2; i++)
+		for (NSString *answer in @[@"identity", @"default", @"cancel", @"reject", @"nil"]) {
+			Certified *d = [Certified new];
+			NSURLSession *s = asking(d, [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration], @[answer]);
+			P(@"== %s %@", i ? "required" : "optional", answer);
+			for (int n = 0; n < 2; n++) {
+				d.next = 0;
+				[[s dataTaskWithURL:U(([NSString stringWithFormat:@"https://127.0.0.1:%d/whoami", certPorts[i]]))] resume];
+				dispatch_semaphore_wait(d.done, DISPATCH_TIME_FOREVER);
+			}
+			[s finishTasksAndInvalidate];
+		}
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -734,7 +786,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

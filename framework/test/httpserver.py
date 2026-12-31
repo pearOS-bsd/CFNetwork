@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The servers of urltest.m: python3 -I httpserver.py [CERT KEY], prints the ports it listens on: HTTP; with a certificate also HTTPS, an HTTP proxy
 (absolute URIs and CONNECT) and a SOCKS 5 proxy.  Both proxies take any host name and serve it themselves, so no name has to resolve."""
-import base64, gzip, hashlib, re, select, socket, socketserver, ssl, sys, threading, time, zlib
+import base64, gzip, hashlib, re, select, socket, socketserver, ssl, sys, os, threading, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -78,6 +78,11 @@ class H(BaseHTTPRequestHandler):
         elif p == "/authlog":
             seen, H.authlog[:] = "\n".join(H.authlog), []
             self.send(200, seen.encode(), text)
+        elif p == "/certports":
+            self.send(200, ("%d %d" % H.cert_ports).encode(), text)
+        elif p == "/whoami":
+            who = self.connection.getpeercert() or {}
+            self.send(200, ("client %s" % dict(x[0] for x in who.get("subject", ())).get("commonName", "-")).encode(), text)
         elif p == "/hello":
             self.send(200, b"hello", text)
         elif p == "/echo":
@@ -137,6 +142,7 @@ class H(BaseHTTPRequestHandler):
     http_port = tls_port = proxy_port = 0
     connect = socks_seen = "nothing"
     authlog = []
+    cert_ports = (0, 0)
     do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = handle_any
 
 
@@ -249,5 +255,19 @@ if len(sys.argv) > 2:
     socketserver.ThreadingTCPServer.daemon_threads = True
     socks = start(socketserver.ThreadingTCPServer(("127.0.0.1", 0), Socks))
     ports += [H.tls_port, H.proxy_port, socks]
+    # client.pem beside the certificate: two more servers, one that takes a client certificate and one that wants it
+    client = os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])), "client.pem")
+    if os.path.exists(client):
+        both = []
+        for mode in (ssl.CERT_OPTIONAL, ssl.CERT_REQUIRED):
+            server_ = Server(("127.0.0.1", 0), H)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.maximum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(sys.argv[1], sys.argv[2])
+            context.load_verify_locations(client)
+            context.verify_mode = mode
+            server_.socket = context.wrap_socket(server_.socket, server_side=True, do_handshake_on_connect=False)
+            both.append(start(server_))
+        H.cert_ports = tuple(both)
 print(*ports, flush=True)
 server.serve_forever()

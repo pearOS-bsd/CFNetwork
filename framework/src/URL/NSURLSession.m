@@ -144,6 +144,7 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	BOOL _invalid, _shared;
 	NSString *_description;
 	NSMutableArray *_known;	/* CFNKnown */
+	NSMutableDictionary *_clients;	/* "host:port" -> the certificates sent to it, or NSNull: none, as answered */
 }
 @end
 
@@ -170,10 +171,17 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	NSMutableArray *_offered, *_proxyOffered;	/* WWW-Authenticate and Proxy-Authenticate lines of the last answer */
 	NSString *_proxyHost;
 	NSInteger _proxyPort;
+	NSString *_declined;	/* the server of this connection asked for a certificate and got none */
+	int _clientAsked;	/* without a certificate, on connections that failed */
 }
 @end
 
 /* the sender of the challenges a delegate is given; answers come through the completion handler */
+/* CFHTTPMessagePriv */
+extern void _CFHTTPMessageSetResponseURL(CFHTTPMessageRef response, CFURLRef url);
+/* private, of CFNetwork: the SSLClientCertificateState of a stream */
+extern const CFStringRef _kCFStreamPropertySSLClientCertificateState;
+
 @interface CFNChallengeSender : NSObject <NSURLAuthenticationChallengeSender>
 @end
 @implementation CFNChallengeSender
@@ -348,6 +356,32 @@ static void streamsTo(NSString *host, UInt32 port, CFReadStreamRef *in, CFWriteS
 	return connected ? NSURLErrorNetworkConnectionLost : NSURLErrorCannotConnectToHost;
 }
 
+/* a question about the connection goes to the session's method, and to the task's when there is none */
+- (NSURLSessionAuthChallengeDisposition)_cfnAskConnection:(NSURLProtectionSpace *)space bySession:(BOOL)bySession credential:(NSURLCredential **)credential
+{
+	NSURLSession *session = _session;
+	id delegate = session->_delegate;
+	NSURLAuthenticationChallenge *challenge = [[NSURLAuthenticationChallenge alloc] initWithProtectionSpace:space proposedCredential:nil previousFailureCount:0
+		failureResponse:nil error:nil sender:[CFNChallengeSender new]];
+	__block NSURLSessionAuthChallengeDisposition disposition = NSURLSessionAuthChallengePerformDefaultHandling;
+	__block NSURLCredential *given = nil;
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	void (^answer)(NSURLSessionAuthChallengeDisposition, NSURLCredential *) = ^(NSURLSessionAuthChallengeDisposition d, NSURLCredential *c) {
+		disposition = d;
+		given = c;
+		dispatch_semaphore_signal(done);
+	};
+	[session->_queue addOperationWithBlock:^{
+		if (bySession)
+			[delegate URLSession:session didReceiveChallenge:challenge completionHandler:answer];
+		else
+			[delegate URLSession:session task:self didReceiveChallenge:challenge completionHandler:answer];
+	}];
+	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+	*credential = given;
+	return disposition;
+}
+
 /* 0 when the server's certificates are accepted, by the delegate or by the system; else the NSURLError */
 - (NSInteger)_cfnCheck:(SecTrustRef)trust host:(NSString *)host port:(NSInteger)port
 {
@@ -363,21 +397,8 @@ static void streamsTo(NSString *host, UInt32 port, CFReadStreamRef *in, CFWriteS
 		[space _cfnSetServerTrust:trust];
 		NSURLAuthenticationChallenge *challenge = [[NSURLAuthenticationChallenge alloc] initWithProtectionSpace:space proposedCredential:nil previousFailureCount:0
 			failureResponse:nil error:nil sender:[CFNChallengeSender new]];
-		__block NSURLSessionAuthChallengeDisposition disposition = NSURLSessionAuthChallengePerformDefaultHandling;
-		__block NSURLCredential *credential = nil;
-		dispatch_semaphore_t done = dispatch_semaphore_create(0);
-		void (^answer)(NSURLSessionAuthChallengeDisposition, NSURLCredential *) = ^(NSURLSessionAuthChallengeDisposition d, NSURLCredential *c) {
-			disposition = d;
-			credential = c;
-			dispatch_semaphore_signal(done);
-		};
-		[session->_queue addOperationWithBlock:^{
-			if (bySession)
-				[delegate URLSession:session didReceiveChallenge:challenge completionHandler:answer];
-			else
-				[delegate URLSession:session task:self didReceiveChallenge:challenge completionHandler:answer];
-		}];
-		dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+		NSURLCredential *credential = nil;
+		NSURLSessionAuthChallengeDisposition disposition = [self _cfnAskConnection:space bySession:bySession credential:&credential];
 		if (disposition == NSURLSessionAuthChallengeCancelAuthenticationChallenge)
 			return NSURLErrorCancelled;
 		if (disposition == NSURLSessionAuthChallengeUseCredential && credential)
@@ -393,6 +414,44 @@ static void streamsTo(NSString *host, UInt32 port, CFReadStreamRef *in, CFWriteS
 	_streamError = why == errSecCertificateExpired ? errSSLCertExpired : why == errSecHostNameMismatch ? errSSLHostNameMismatch : errSSLXCertChainInvalid;
 	_trust = (__bridge id)trust;
 	return NSURLErrorServerCertificateUntrusted;
+}
+
+/* the server asked for a certificate (handshake done or not): 0 to go on, CFN_AGAIN to connect again, else the NSURLError */
+- (NSInteger)_cfnClient:(CFReadStreamRef)in host:(NSString *)host port:(NSInteger)port
+{
+	int state = 0;
+	CFTypeRef number = CFReadStreamCopyProperty(in, _kCFStreamPropertySSLClientCertificateState);
+	if (number) {
+		CFNumberGetValue(number, kCFNumberIntType, &state);
+		CFRelease(number);
+	}
+	NSURLSession *session = _session;
+	NSString *key = [NSString stringWithFormat:@"%@:%ld", host, (long)port];
+	@synchronized (session) {
+		if (state != 1 /* kSSLClientCertRequested */ || session->_clients[key])
+			return 0;
+	}
+	id delegate = session->_delegate;
+	BOOL bySession = [delegate respondsToSelector:@selector(URLSession:didReceiveChallenge:completionHandler:)];
+	if (!bySession && ![delegate respondsToSelector:@selector(URLSession:task:didReceiveChallenge:completionHandler:)])
+		return 0;
+	NSURLProtectionSpace *space = [[NSURLProtectionSpace alloc] initWithHost:host port:port protocol:NSURLProtectionSpaceHTTPS realm:nil
+		authenticationMethod:NSURLAuthenticationMethodClientCertificate];
+	NSURLCredential *credential = nil;
+	NSURLSessionAuthChallengeDisposition disposition = [self _cfnAskConnection:space bySession:bySession credential:&credential];
+	if (disposition == NSURLSessionAuthChallengeCancelAuthenticationChallenge) {
+		_cancelled = 1;
+		return NSURLErrorCancelled;
+	}
+	if (disposition == NSURLSessionAuthChallengeUseCredential && credential.identity) {
+		NSMutableArray *certificates = [NSMutableArray arrayWithObject:(__bridge id)credential.identity];
+		if (credential.certificates)
+			[certificates addObjectsFromArray:credential.certificates];
+		@synchronized (session) { session->_clients[key] = certificates; }
+		return CFN_AGAIN;
+	}
+	_declined = key;	/* remembered once the connection has worked */
+	return 0;
 }
 
 /* ---- one request on one connection ---- */
@@ -633,6 +692,7 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 	NSString *host = url.host;
 	_streamDomain = _streamError = 0;
 	_trust = nil;
+	_declined = nil;
 	_offered = [NSMutableArray array];
 	_proxyOffered = [NSMutableArray array];
 	_proxyHost = proxyHost;
@@ -663,7 +723,13 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 			CFReadStreamSetProperty(c.in, kCFStreamPropertyCONNECTProxy, (__bridge CFTypeRef)d);
 		}
 		/* the certificates are checked here, after the handshake and before anything is sent: a delegate has a word */
-		NSDictionary *ssl = @{(__bridge id)kCFStreamSSLPeerName: host, (__bridge id)kCFStreamSSLValidatesCertificateChain: @NO};
+		NSMutableDictionary *ssl = [@{(__bridge id)kCFStreamSSLPeerName: host, (__bridge id)kCFStreamSSLValidatesCertificateChain: @NO} mutableCopy];
+		NSURLSession *session = _session;
+		@synchronized (session) {
+			id certificates = session->_clients[[NSString stringWithFormat:@"%@:%ld", host, (long)port]];
+			if ([certificates isKindOfClass:[NSArray class]])
+				ssl[(__bridge id)kCFStreamSSLCertificates] = certificates;
+		}
 		CFReadStreamSetProperty(c.in, kCFStreamPropertySSLSettings, (__bridge CFTypeRef)ssl);
 	}
 	NSInteger error = 0;
@@ -676,6 +742,9 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 			CFStreamStatus s = CFWriteStreamGetStatus(c.out);
 			if (s == kCFStreamStatusError || s == kCFStreamStatusClosed || s == kCFStreamStatusAtEnd) {
 				error = [self _cfnStreamCode:CFWriteStreamGetError(c.out) connected:NO];
+				NSInteger client = [self _cfnClient:c.in host:host port:port];
+				if (client)
+					error = client;
 				goto out;
 			}
 			if ((error = [self _cfnWait:&c]))
@@ -688,7 +757,7 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 		}
 		error = [self _cfnCheck:(SecTrustRef)trust host:host port:port];
 		CFRelease(trust);
-		if (error)
+		if (error || (error = [self _cfnClient:c.in host:host port:port]))
 			goto out;
 		c.last = CFAbsoluteTimeGetCurrent();
 	}
@@ -808,6 +877,19 @@ out:
 		error = proxyFailure;
 		_streamDomain = 4;
 		_streamError = proxyStream;
+	}
+	/* a server that wanted the certificate it did not get: macOS 26.7.2 tries once more, asking again */
+	if (_declined && error && error != NSURLErrorCancelled) {
+		if (++_clientAsked < 2)
+			error = CFN_AGAIN;
+		else {
+			error = NSURLErrorSecureConnectionFailed;
+			_streamDomain = kCFStreamErrorDomainSSL;
+			_streamError = errSSLPeerHandshakeFail;
+		}
+	} else if (_declined && !error) {
+		NSURLSession *session = _session;
+		@synchronized (session) { session->_clients[_declined] = [NSNull null]; }
 	}
 	CFReadStreamClose(c.in);
 	CFWriteStreamClose(c.out);
@@ -1118,6 +1200,11 @@ static BOOL storable(NSHTTPURLResponse *r)
 			_authorization = [self _cfnKnownFor:q];
 		fresh_ = NO;
 		code = [self _cfnExchange:q body:body response:&response data:&data wire:&wire];
+		if (code == CFN_AGAIN) {
+			code = 0;
+			_streamError = 0;
+			continue;
+		}
 		if (code == CFN_HTTPS_PROXY_FAILURE && _streamError == -2102) {
 			NSInteger other = 0;
 			if ([self _cfnProxyChallenge:proxyTrying code:&other]) {
@@ -1291,6 +1378,7 @@ static NSURLSession *sharedSession;
 		_queue = q;
 		_tasks = [NSMutableArray array];
 		_known = [NSMutableArray array];
+		_clients = [NSMutableDictionary dictionary];
 	}
 	return self;
 }

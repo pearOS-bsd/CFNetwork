@@ -175,6 +175,8 @@ extern NSString *const NSURLProtectionSpaceFTP, *const NSURLProtectionSpaceFTPPr
 
 @interface NSURLCredential : NSObject
 + (NSURLCredential *)credentialForTrust:(SecTrustRef)trust;
+- (SecIdentityRef)identity;
+- (NSArray *)certificates;
 + (NSURLCredential *)credentialWithUser:(NSString *)user password:(NSString *)password persistence:(NSURLCredentialPersistence)persistence;
 - (NSURLCredentialPersistence)persistence;
 - (NSString *)user;
