@@ -88,3 +88,8 @@ enum { NSSortStable = 1UL << 4 };
 - (void)setTimeZone:(NSTimeZone *)zone;
 - (void)setDateFormat:(NSString *)format;
 @end
+
+typedef NSString *NSRunLoopMode;
+@interface NSBlockOperation : NSOperation
++ (instancetype)blockOperationWithBlock:(void (^)(void))block;
+@end

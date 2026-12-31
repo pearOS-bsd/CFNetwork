@@ -248,7 +248,7 @@ static NSURLSession *connectionSession(void)
 	@synchronized (self) {
 		if (_queue) {
 			NSOperation *op = [NSBlockOperation blockOperationWithBlock:live];
-			if (_last && !_last.finished)
+			if (_last && !_last.isFinished)
 				[op addDependency:_last];
 			_last = op;
 			[_queue addOperation:op];

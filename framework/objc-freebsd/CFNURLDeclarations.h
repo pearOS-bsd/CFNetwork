@@ -12,6 +12,9 @@
 #import <Foundation/NSDate.h>
 #import <Foundation/NSURL.h>
 #import <Foundation/NSError.h>
+#import <Foundation/NSRunLoop.h>
+#import <Foundation/NSOperation.h>
+#import <Foundation/NSOperationQueue.h>
 #include <stdint.h>
 
 @class NSInputStream, NSOperationQueue, NSURLCredentialStorage, NSURLSession, NSURLSessionTask, NSURLProtectionSpace, NSURLCredential, NSURLAuthenticationChallenge;
