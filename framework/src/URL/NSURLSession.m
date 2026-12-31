@@ -861,7 +861,7 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 	CFNH2Stream *stream = [connection open:twoHeaders([self _cfnHead:q body:body proxy:NO], q.URL) body:body];
 	if (!stream)
 		return ++_twoTries < 9 ? CFN_AGAIN : NSURLErrorNetworkConnectionLost;
-	Connection c = { .timeout = q.timeoutInterval };
+	Connection c = { .timeout = q.timeoutInterval, .last = CFAbsoluteTimeGetCurrent() };
 	NSUInteger sent = 0, got = 0;
 	BOOL alive = YES;
 	while (!stream->done && alive) {
@@ -935,7 +935,7 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 		if (open.usable)
 			return [self _cfnTwo:open reused:YES request:q body:body response:response data:result wire:wire];
 	}
-	Connection c = { .timeout = q.timeoutInterval };
+	Connection c = { .timeout = q.timeoutInterval, .last = CFAbsoluteTimeGetCurrent() };
 	NSString *key = [NSString stringWithFormat:@"%@://%@:%u %@:%@", scheme, host.lowercaseString, (unsigned)port, proxyHost, proxyPort];
 	dispatch_semaphore_t slot = [self _cfnSlot:key];
 	if (!slot)
@@ -1058,6 +1058,7 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 			c.link = nil;	/* the HTTP/2 connection has it now */
 			c.connected = YES;
 			@synchronized (_session) { _session->_two[pool] = open; }
+			nothing = NO;	/* HTTP/2 has its own rules for sending again */
 			error = [self _cfnTwo:open reused:NO request:q body:body response:response data:result wire:wire];
 			goto out;
 		}
