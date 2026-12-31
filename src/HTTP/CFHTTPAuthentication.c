@@ -529,6 +529,24 @@ _AuthConnectionSpecificRelease(CFAllocatorRef allocator, _AuthConnectionSpecific
 #pragma mark Header Parsing
 #endif
 
+/* Modified for pearOS: "realm" -> "Realm", "auth-data" -> "Auth-Data", the spelling of the
+ * kCFHTTPAuthenticationProperty keys.  _CFCapitalizeHeader keeps the spelling of names it does not know. */
+static CFStringRef _copyParameterName(CFStringRef name) {
+    CFMutableStringRef s = CFStringCreateMutableCopy(NULL, 0, name);
+    CFIndex i, n = CFStringGetLength(s);
+    CFStringLowercase(s, NULL);
+    for (i = 0; i < n; i++) {
+        UniChar c = CFStringGetCharacterAtIndex(s, i);
+        if (c >= 'a' && c <= 'z' && (i == 0 || CFStringGetCharacterAtIndex(s, i - 1) == '-')) {
+            c -= 'a' - 'A';
+            CFStringRef upper = CFStringCreateWithCharacters(NULL, &c, 1);
+            CFStringReplace(s, CFRangeMake(i, 1), upper);
+            CFRelease(upper);
+        }
+    }
+    return s;
+}
+
 /* static */
 CFStringRef _canonicalSchemeName(CFStringRef scheme) {
 
@@ -803,7 +821,7 @@ Boolean _CFHTTPAuthenticationParseHeader(CFStringRef headerValue, Boolean isInfo
         else if (key) {
             assert(current_scheme && !expectingBase64);
             // Sucessfully found key=value
-            CFStringRef properKey = _CFCapitalizeHeader(key);
+            CFStringRef properKey = _copyParameterName(key);
             CFDictionarySetValue(current_scheme, properKey, value);
             CFRelease(properKey);
             CFRelease(key);
@@ -2198,7 +2216,8 @@ CFHTTPAuthenticationRef CFHTTPAuthenticationCreateFromResponse(CFAllocatorRef al
     }
 
     current_scheme = (CFMutableDictionaryRef)CFDictionaryGetValue(result->_schemes, kCFHTTPAuthenticationSchemeBasic);
-    if (!result->_preferred && current_scheme
+    /* Modified for pearOS: not without the URL, the code below needs it (macOS 26.7.2 adds nothing then) */
+    if (!result->_preferred && current_scheme && url
         && CFDictionaryContainsKey(current_scheme, kCFHTTPAuthenticationPropertyRealm))
     {
         result->_preferred = current_scheme;
