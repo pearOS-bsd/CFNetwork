@@ -34,8 +34,7 @@ BOOL CFNH2Available(void)
 
 @interface CFNH2 () {
 @public
-	CFReadStreamRef _in;
-	CFWriteStreamRef _out;
+	CFNLink *_link;
 	nghttp2_session *_session;
 	NSMutableData *_pending;		/* bytes not yet taken by the socket */
 	NSMutableDictionary *_streams;		/* number -> CFNH2Stream, while open */
@@ -117,7 +116,7 @@ static ssize_t readBody(nghttp2_session *s, int32_t number, uint8_t *buf, size_t
 }
 
 @implementation CFNH2
-- (instancetype)initWithRead:(CFReadStreamRef)in write:(CFWriteStreamRef)out
+- (instancetype)initWithLink:(CFNLink *)link
 {
 	if (!(self = [super init]) || !CFNH2Available())
 		return nil;
@@ -139,8 +138,7 @@ static ssize_t readBody(nghttp2_session *s, int32_t number, uint8_t *buf, size_t
 	nghttp2_settings_entry settings[] = { { NGHTTP2_SETTINGS_ENABLE_PUSH, 0 }, { NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 1 << 21 } };
 	p_submit_settings(_session, NGHTTP2_FLAG_NONE, settings, 2);
 	p_submit_window_update(_session, NGHTTP2_FLAG_NONE, 0, (1 << 24) - 65535);
-	_in = in;
-	_out = out;
+	_link = link;
 	return self;
 }
 
@@ -148,14 +146,6 @@ static ssize_t readBody(nghttp2_session *s, int32_t number, uint8_t *buf, size_t
 {
 	if (_session)
 		p_session_del(_session);
-	if (_in) {
-		CFReadStreamClose(_in);
-		CFRelease(_in);
-	}
-	if (_out) {
-		CFWriteStreamClose(_out);
-		CFRelease(_out);
-	}
 }
 
 - (BOOL)usable
@@ -206,9 +196,9 @@ static ssize_t readBody(nghttp2_session *s, int32_t number, uint8_t *buf, size_t
 			else if (n)
 				[_pending appendBytes:p length:n];
 		}
-		if (!_pending.length || !CFWriteStreamCanAcceptBytes(_out))
+		if (!_pending.length || ![_link canWrite])
 			break;
-		CFIndex w = CFWriteStreamWrite(_out, _pending.bytes, _pending.length);
+		CFIndex w = [_link write:_pending.bytes length:_pending.length];
 		if (w <= 0) {
 			_dead = YES;
 			break;
@@ -216,15 +206,15 @@ static ssize_t readBody(nghttp2_session *s, int32_t number, uint8_t *buf, size_t
 		[_pending replaceBytesInRange:NSMakeRange(0, w) withBytes:NULL length:0];
 	}
 	for (int i = 0; i < 32 && !_dead; i++) {
-		CFStreamStatus s = CFReadStreamGetStatus(_in);
+		CFStreamStatus s = [_link status];
 		if (s == kCFStreamStatusError || s == kCFStreamStatusAtEnd || s == kCFStreamStatusClosed) {
 			_dead = YES;
 			break;
 		}
-		if (!CFReadStreamHasBytesAvailable(_in))
+		if (![_link hasBytes])
 			break;
 		uint8_t buf[32768];
-		CFIndex r = CFReadStreamRead(_in, buf, sizeof(buf));
+		CFIndex r = [_link read:buf length:sizeof(buf)];
 		if (r <= 0 || p_session_mem_recv(_session, buf, r) != r) {
 			_dead = YES;
 			break;

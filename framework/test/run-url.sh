@@ -26,7 +26,7 @@ if [ -n "${CFN_OBJECTS:-}" ]; then
 fi
 clang $F "$H/urltest.m" $OBJS $own -o "$O/urltest" -framework Foundation -framework CFNetwork -framework Security -lz -lsqlite3 || exit 1
 SERVER=
-trap 'kill $SERVER 2>/dev/null' EXIT
+trap 'kill $SERVER $SERVER13 2>/dev/null' EXIT
 # a server of its own for each run (it counts the requests); sets PORT once it listens
 serve() {
 	: > "$O/server.port"
@@ -49,7 +49,10 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=tls.example -addext
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=client -addext extendedKeyUsage=clientAuth -keyout client.key -out client.pem 2>>openssl.log &&
 	openssl pkcs12 -export -inkey client.key -in client.pem -passout pass:pw -out client.p12 2>>openssl.log || { cat openssl.log; exit 1; }
 bad=0
-for s in ${*:-request response cookie storage stored session delegate cache cached tls proxy auth cert h2 connection protocol local reuse download stream}; do
+# a server of TLS 1.3 only, for the tls13 section (Python's ssl of macOS has LibreSSL 2.8, without it)
+export TLS13PORT=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+openssl s_server -accept $TLS13PORT -tls1_3 -www -quiet -cert cert.pem -key key.pem > server13.log 2>&1 & SERVER13=$!
+for s in ${*:-request response cookie storage stored session delegate cache cached tls tls13 proxy auth cert h2 connection protocol local reuse download stream}; do
 	for w in system ours; do
 		# each in its own home, so that cookies and cache are those of this run ("stored" and "cached" read what the run before them wrote)
 		case $s in stored|cached) ;; *) HOMEDIR=$(mktemp -d "$O/home-$w.XXXXXX"); echo "$HOMEDIR" > home-$w.path ;; esac

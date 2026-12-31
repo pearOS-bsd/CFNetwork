@@ -485,6 +485,35 @@ static void tls(void)
 	challenged([BothChallenged class], NSURLSessionAuthChallengePerformDefaultHandling, nil, local);
 }
 
+/* a server of TLS 1.3 only (openssl s_server -www, started by run-url.sh), and the limits a configuration puts on the versions */
+static void tls13(void)
+{
+	int port = atoi(getenv("TLS13PORT") ?: "0");
+	NSString *modern = [NSString stringWithFormat:@"https://127.0.0.1:%d/", port];
+	NSString *old = [NSString stringWithFormat:@"https://127.0.0.1:%d/hello", tlsPort];
+	int cases[][3] = { {0, 0, 1}, {0, 0, 1}, {0, tls_protocol_version_TLSv12, 1}, {tls_protocol_version_TLSv13, 0, 1}, {0, 0, 0}, {tls_protocol_version_TLSv13, 0, 0}, {0, tls_protocol_version_TLSv12, 0} };
+	Challenged *d = [SessionChallenged new];
+	d.disposition = -1;
+	for (int i = 0; i < 7; i++) {
+		NSURLSessionConfiguration *c = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+		if (i == 0) P(@"usual versions %d %d", (int)c.TLSMinimumSupportedProtocolVersion, (int)c.TLSMaximumSupportedProtocolVersion);
+		if (cases[i][0]) c.TLSMinimumSupportedProtocolVersion = cases[i][0];
+		if (cases[i][1]) c.TLSMaximumSupportedProtocolVersion = cases[i][1];
+		c.timeoutIntervalForRequest = 20;
+		NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:c delegate:d delegateQueue:nil];
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		P(@"== %@ server, versions %d %d", cases[i][2] ? @"a TLS 1.3" : @"the old", cases[i][0], cases[i][1]);
+		/* the challenge goes to the session's delegate, the end to the handler */
+		[[s dataTaskWithURL:U(cases[i][2] ? modern : old) completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
+			if (e) P(@"error %@ %ld stream %@", e.domain, (long)e.code, e.userInfo[@"_kCFStreamErrorCodeKey"] ? @"given" : @"-");
+			else P(@"status %ld, TLS 1.3 %d", (long)((NSHTTPURLResponse *)r).statusCode, [[[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding] containsString:@"TLSv1.3"]);
+			dispatch_semaphore_signal(done);
+		}] resume];
+		dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+		[s finishTasksAndInvalidate];
+	}
+}
+
 /* real servers: needs the network, and badssl.com does not always answer, so not in the default run */
 static void public(void)
 {
@@ -1902,7 +1931,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

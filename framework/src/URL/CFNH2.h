@@ -4,6 +4,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import "CFNLink.h"
 
 /* NO when the library is not there: then h2 is not offered */
 extern BOOL CFNH2Available(void);
@@ -22,8 +23,8 @@ extern BOOL CFNH2Available(void);
 @end
 
 @interface CFNH2 : NSObject
-/* takes over the two streams (closes and releases them in the end); nil when the session cannot be made */
-- (instancetype)initWithRead:(CFReadStreamRef)in write:(CFWriteStreamRef)out;
+/* over a connection that agreed on h2; nil when the session cannot be made */
+- (instancetype)initWithLink:(CFNLink *)link;
 /* NO when no new request can go here (closed, broken or told to go away) */
 - (BOOL)usable;
 /* headers: [name, value] with the pseudo-headers first; nil when the request cannot be started */

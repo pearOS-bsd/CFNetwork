@@ -8,6 +8,7 @@
 #import <Security/Security.h>
 #import <Security/SecureTransport.h>
 #import "CFNH2.h"
+#import "CFNLink.h"
 #include <zlib.h>
 #include <unistd.h>
 
@@ -18,26 +19,6 @@ const float NSURLSessionTaskPriorityDefault = 0.5, NSURLSessionTaskPriorityLow =
 
 @interface NSHTTPCookieStorage (CFNSession)
 - (instancetype)_initCFNFile:(NSString *)file;
-@end
-
-/* an HTTP/1.1 connection waiting for the next request to its server */
-@interface CFNIdle : NSObject {
-@public
-	CFReadStreamRef in;
-	CFWriteStreamRef out;
-	CFAbsoluteTime since;
-}
-@end
-@implementation CFNIdle
-- (void)dealloc
-{
-	if (in) {
-		CFReadStreamClose(in);
-		CFWriteStreamClose(out);
-		CFRelease(in);
-		CFRelease(out);
-	}
-}
 @end
 
 /* ---- the configuration ---- */
@@ -56,6 +37,7 @@ const float NSURLSessionTaskPriorityDefault = 0.5, NSURLSessionTaskPriorityLow =
 	NSURLCache *_cache;
 	NSInteger _perHost;
 	NSArray *_protocols;
+	int _tlsLowest, _tlsHighest;	/* protocol versions, 0: the usual */
 }
 @end
 
@@ -103,6 +85,7 @@ static NSURLSessionConfiguration *blank(Class c)
 	s->_cellular = _cellular; s->_expensive = _expensive; s->_constrained = _constrained; s->_waits = _waits; s->_discretionary = _discretionary; s->_launchEvents = _launchEvents;
 	s->_pipelining = _pipelining; s->_setCookies = _setCookies; s->_proxies = _proxies; s->_headers = _headers; s->_cookiePolicy = _cookiePolicy; s->_cookies = _cookies;
 	s->_credentials = _credentials; s->_cache = _cache; s->_perHost = _perHost; s->_protocols = _protocols;
+	s->_tlsLowest = _tlsLowest; s->_tlsHighest = _tlsHighest;
 	return s;
 }
 
@@ -145,6 +128,10 @@ static NSURLSessionConfiguration *blank(Class c)
 - (void)setURLCredentialStorage:(NSURLCredentialStorage *)v { _credentials = v; }
 - (NSURLCache *)URLCache { return _cache; }
 - (void)setURLCache:(NSURLCache *)v { _cache = v; }
+- (tls_protocol_version_t)TLSMinimumSupportedProtocolVersion { return _tlsLowest ? (tls_protocol_version_t)_tlsLowest : tls_protocol_version_TLSv12; }
+- (void)setTLSMinimumSupportedProtocolVersion:(tls_protocol_version_t)v { _tlsLowest = v; }
+- (tls_protocol_version_t)TLSMaximumSupportedProtocolVersion { return _tlsHighest ? (tls_protocol_version_t)_tlsHighest : tls_protocol_version_TLSv13; }
+- (void)setTLSMaximumSupportedProtocolVersion:(tls_protocol_version_t)v { _tlsHighest = v; }
 - (NSArray *)protocolClasses { return _protocols; }
 - (void)setProtocolClasses:(NSArray *)v { _protocols = [v copy]; }
 
@@ -168,8 +155,9 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	NSString *_description;
 	NSMutableArray *_known;	/* CFNKnown */
 	NSMutableDictionary *_clients;	/* "host:port" -> the certificates sent to it, or NSNull: none, as answered */
+	NSMutableSet *_certified;	/* "host:port" of the servers that ask for a certificate */
 	NSMutableDictionary *_two;	/* "host:port" and the proxy -> CFNH2, the HTTP/2 connections */
-	NSMutableDictionary *_idle;	/* server and proxy -> CFNIdle, the HTTP/1.1 connections kept open */
+	NSMutableDictionary *_idle;	/* server and proxy -> CFNLink, the HTTP/1.1 connections kept open */
 	NSMutableDictionary *_slots;	/* server and proxy -> semaphore: how many requests are there at once */
 }
 @end
@@ -491,8 +479,7 @@ static void streamsTo(NSString *host, UInt32 port, CFReadStreamRef *in, CFWriteS
 /* ---- one request on one connection ---- */
 
 typedef struct {
-	CFReadStreamRef in;
-	CFWriteStreamRef out;
+	__strong CFNLink *link;
 	CFAbsoluteTime last;	/* of the last progress: the time-out is for a silence */
 	NSTimeInterval timeout;
 	BOOL connected;
@@ -512,20 +499,20 @@ typedef struct {
 - (NSInteger)_cfnSend:(Connection *)c bytes:(const uint8_t *)p length:(size_t)n
 {
 	while (n) {
-		CFStreamStatus s = CFWriteStreamGetStatus(c->out);
+		CFStreamStatus s = [c->link status];
 		if (s == kCFStreamStatusError)
-			return [self _cfnStreamCode:CFWriteStreamGetError(c->out) connected:c->connected];
+			return [self _cfnStreamCode:[c->link error] connected:c->connected];
 		if (s == kCFStreamStatusClosed)
 			return NSURLErrorNetworkConnectionLost;
-		if (!CFWriteStreamCanAcceptBytes(c->out)) {
+		if (![c->link canWrite]) {
 			NSInteger e = [self _cfnWait:c];
 			if (e)
 				return e;
 			continue;
 		}
-		CFIndex w = CFWriteStreamWrite(c->out, p, n);
+		CFIndex w = [c->link write:p length:n];
 		if (w <= 0)
-			return [self _cfnStreamCode:CFWriteStreamGetError(c->out) connected:c->connected];
+			return [self _cfnStreamCode:[c->link error] connected:c->connected];
 		c->connected = YES;
 		c->last = CFAbsoluteTimeGetCurrent();
 		p += w;
@@ -538,18 +525,18 @@ typedef struct {
 - (NSInteger)_cfnReceive:(Connection *)c into:(NSMutableData *)data end:(BOOL *)end
 {
 	for (;;) {
-		CFStreamStatus s = CFReadStreamGetStatus(c->in);
+		CFStreamStatus s = [c->link status];
 		if (s == kCFStreamStatusError)
-			return [self _cfnStreamCode:CFReadStreamGetError(c->in) connected:c->connected];
+			return [self _cfnStreamCode:[c->link error] connected:c->connected];
 		if (s == kCFStreamStatusAtEnd || s == kCFStreamStatusClosed) {
 			*end = YES;
 			return 0;
 		}
-		if (CFReadStreamHasBytesAvailable(c->in)) {
+		if ([c->link hasBytes]) {
 			uint8_t buf[32768];
-			CFIndex r = CFReadStreamRead(c->in, buf, sizeof(buf));
+			CFIndex r = [c->link read:buf length:sizeof(buf)];
 			if (r < 0)
-				return [self _cfnStreamCode:CFReadStreamGetError(c->in) connected:c->connected];
+				return [self _cfnStreamCode:[c->link error] connected:c->connected];
 			if (r == 0)
 				*end = YES;
 			else
@@ -959,26 +946,33 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 	/* a request without a time-out of its own takes the session's */
 	if (c.timeout == 60)
 		c.timeout = _session->_configuration->_requestTimeout;
-	CFNIdle *idle = [self _cfnTake:key];
-	if (idle) {
-		c.in = idle->in;
-		c.out = idle->out;
-		idle->in = NULL;
+	CFReadStreamRef in = NULL;
+	CFWriteStreamRef out = NULL;
+	NSString *server = [NSString stringWithFormat:@"%@:%ld", host, (long)port];
+	BOOL own = NO;
+	c.link = [self _cfnTake:key];
+	if (c.link) {
 		c.connected = reused = YES;
 		goto send;
 	}
 	if (absolute)
-		streamsTo(proxyHost, proxyPort.unsignedIntValue, &c.in, &c.out);
+		streamsTo(proxyHost, proxyPort.unsignedIntValue, &in, &out);
 	else
-		streamsTo(host, port, &c.in, &c.out);
-	if (!c.in || !c.out) {
+		streamsTo(host, port, &in, &out);
+	if (!in || !out) {
 		dispatch_semaphore_signal(slot);
 		return NSURLErrorCannotConnectToHost;
 	}
-	CFReadStreamSetProperty(c.in, kCFStreamPropertyShouldCloseNativeSocket, kCFBooleanTrue);
+	c.link = [[CFNLink alloc] initWithRead:in write:out];
+	/* TLS 1.3 is libssl's; a server that wants a certificate is spoken to by the streams */
+	if (tls && CFNTLSAvailable()) {
+		NSURLSession *session = _session;
+		@synchronized (session) { own = !session->_clients[server] && ![session->_certified containsObject:server]; }
+	}
+	CFReadStreamSetProperty(in, kCFStreamPropertyShouldCloseNativeSocket, kCFBooleanTrue);
 	if (socks) {
 		NSDictionary *d = @{(__bridge id)kCFStreamPropertySOCKSProxyHost: proxyHost, (__bridge id)kCFStreamPropertySOCKSProxyPort: proxyPort};
-		CFReadStreamSetProperty(c.in, kCFStreamPropertySOCKSProxy, (__bridge CFTypeRef)d);
+		CFReadStreamSetProperty(in, kCFStreamPropertySOCKSProxy, (__bridge CFTypeRef)d);
 	}
 	if (tls) {
 		if (proxy && !socks) {
@@ -988,8 +982,15 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 				extra[@"Proxy-Authorization"] = _proxyAuthorization;
 			NSDictionary *d = @{(__bridge id)kCFStreamPropertyCONNECTProxyHost: proxyHost, (__bridge id)kCFStreamPropertyCONNECTProxyPort: proxyPort,
 				(__bridge id)kCFStreamPropertyCONNECTAdditionalHeaders: extra};
-			CFReadStreamSetProperty(c.in, kCFStreamPropertyCONNECTProxy, (__bridge CFTypeRef)d);
+			CFReadStreamSetProperty(in, kCFStreamPropertyCONNECTProxy, (__bridge CFTypeRef)d);
 		}
+	}
+	if (tls && own) {
+		if (![c.link startTLS:host h2:CFNH2Available() lowest:_session->_configuration->_tlsLowest highest:_session->_configuration->_tlsHighest]) {
+			error = NSURLErrorSecureConnectionFailed;
+			goto out;
+		}
+	} else if (tls) {
 		/* the certificates are checked here, after the handshake and before anything is sent: a delegate has a word */
 		NSMutableDictionary *ssl = [@{(__bridge id)kCFStreamSSLPeerName: host, (__bridge id)kCFStreamSSLValidatesCertificateChain: @NO} mutableCopy];
 		NSURLSession *session = _session;
@@ -998,23 +999,29 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 			if ([certificates isKindOfClass:[NSArray class]])
 				ssl[(__bridge id)kCFStreamSSLCertificates] = certificates;
 		}
-		CFReadStreamSetProperty(c.in, kCFStreamPropertySSLSettings, (__bridge CFTypeRef)ssl);
-		SSLContextRef context = CFNH2Available() ? (SSLContextRef)CFReadStreamCopyProperty(c.in, kCFStreamPropertySSLContext) : NULL;
+		CFReadStreamSetProperty(in, kCFStreamPropertySSLSettings, (__bridge CFTypeRef)ssl);
+		SSLContextRef context = CFNH2Available() ? (SSLContextRef)CFReadStreamCopyProperty(in, kCFStreamPropertySSLContext) : NULL;
 		if (context) {
 			SSLSetALPNProtocols(context, (__bridge CFArrayRef)@[@"h2", @"http/1.1"]);
 			CFRelease(context);
 		}
 	}
-	if (!CFReadStreamOpen(c.in) || !CFWriteStreamOpen(c.out)) {
-		error = [self _cfnStreamCode:CFReadStreamGetError(c.in) connected:NO];
+	if (!CFReadStreamOpen(in) || !CFWriteStreamOpen(out)) {
+		error = [self _cfnStreamCode:CFReadStreamGetError(in) connected:NO];
 		goto out;
 	}
 	if (tls) {
-		while (!CFWriteStreamCanAcceptBytes(c.out)) {
-			CFStreamStatus s = CFWriteStreamGetStatus(c.out);
+		while (![c.link canWrite]) {
+			CFStreamStatus s = [c.link status];
+			if (c.link.wantsCertificate) {
+				NSURLSession *session = _session;
+				@synchronized (session) { [session->_certified addObject:server]; }
+				error = CFN_AGAIN;
+				goto out;
+			}
 			if (s == kCFStreamStatusError || s == kCFStreamStatusClosed || s == kCFStreamStatusAtEnd) {
-				error = [self _cfnStreamCode:CFWriteStreamGetError(c.out) connected:NO];
-				NSInteger client = [self _cfnClient:c.in host:host port:port];
+				error = [self _cfnStreamCode:[c.link error] connected:NO];
+				NSInteger client = own ? 0 : [self _cfnClient:in host:host port:port];
 				if (client)
 					error = client;
 				goto out;
@@ -1022,18 +1029,18 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 			if ((error = [self _cfnWait:&c]))
 				goto out;
 		}
-		CFTypeRef trust = CFReadStreamCopyProperty(c.in, kCFStreamPropertySSLPeerTrust);
+		CFTypeRef trust = own ? [c.link copyTrust:host] : CFReadStreamCopyProperty(in, kCFStreamPropertySSLPeerTrust);
 		if (!trust) {
 			error = NSURLErrorSecureConnectionFailed;
 			goto out;
 		}
 		error = [self _cfnCheck:(SecTrustRef)trust host:host port:port];
 		CFRelease(trust);
-		if (error || (error = [self _cfnClient:c.in host:host port:port]))
+		if (error || (!own && (error = [self _cfnClient:in host:host port:port])))
 			goto out;
 		c.last = CFAbsoluteTimeGetCurrent();
-		BOOL two = NO;
-		SSLContextRef context = CFNH2Available() ? (SSLContextRef)CFReadStreamCopyProperty(c.in, kCFStreamPropertySSLContext) : NULL;
+		BOOL two = own && [c.link speaksH2];
+		SSLContextRef context = !own && CFNH2Available() ? (SSLContextRef)CFReadStreamCopyProperty(in, kCFStreamPropertySSLContext) : NULL;
 		if (context) {
 			CFArrayRef chosen = NULL;
 			if (!SSLCopyALPNProtocols(context, &chosen) && chosen) {
@@ -1043,13 +1050,12 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 			CFRelease(context);
 		}
 		if (two) {
-			CFNH2 *open = [[CFNH2 alloc] initWithRead:c.in write:c.out];
+			CFNH2 *open = [[CFNH2 alloc] initWithLink:c.link];
 			if (!open) {
 				error = NSURLErrorSecureConnectionFailed;
 				goto out;
 			}
-			c.in = NULL;	/* the connection has the streams now */
-			c.out = NULL;
+			c.link = nil;	/* the HTTP/2 connection has it now */
 			c.connected = YES;
 			@synchronized (_session) { _session->_two[pool] = open; }
 			error = [self _cfnTwo:open reused:NO request:q body:body response:response data:result wire:wire];
@@ -1153,7 +1159,7 @@ send:
 				if ((error = [self _cfnReceive:&c into:in end:&end]))
 					goto out;
 				_received = MIN(in.length, want);
-				if (in.length < want && !end && CFReadStreamHasBytesAvailable(c.in))
+				if (in.length < want && !end && [c.link hasBytes] && [c.link status] != kCFStreamStatusAtEnd)
 					continue;	/* what is there already is given at once */
 				if ((error = [self _cfnPiece:in length:(NSUInteger)MIN(in.length, want)]))
 					goto out;
@@ -1176,7 +1182,7 @@ out:
 		error = CFN_AGAIN;
 	/* a tunnel the proxy wants a password for */
 	if (tls && error && proxy && !socks && !c.connected) {
-		CFHTTPMessageRef answer = (CFHTTPMessageRef)CFReadStreamCopyProperty(c.in, kCFStreamPropertyCONNECTResponse);
+		CFHTTPMessageRef answer = (CFHTTPMessageRef)CFReadStreamCopyProperty(c.link->in, kCFStreamPropertyCONNECTResponse);
 		if (answer) {
 			if (CFHTTPMessageIsHeaderComplete(answer) && CFHTTPMessageGetResponseStatusCode(answer) == 407) {
 				NSString *offer = CFBridgingRelease(CFHTTPMessageCopyHeaderFieldValue(answer, CFSTR("Proxy-Authenticate")));
@@ -1206,14 +1212,9 @@ out:
 		NSURLSession *session = _session;
 		@synchronized (session) { session->_clients[_declined] = [NSNull null]; }
 	}
-	if (c.in && keep && !error)
-		[self _cfnKeep:c.in write:c.out for:key];
-	else if (c.in) {
-		CFReadStreamClose(c.in);
-		CFWriteStreamClose(c.out);
-		CFRelease(c.in);
-		CFRelease(c.out);
-	}
+	if (c.link && keep && !error)
+		[self _cfnKeep:c.link for:key];
+	c.link = nil;
 	dispatch_semaphore_signal(slot);
 	return error;
 }
@@ -1493,35 +1494,31 @@ static BOOL storable(NSHTTPURLResponse *r)
 }
 
 /* the connection used last that the server has not closed meanwhile: bytes or an end to read say it has */
-- (CFNIdle *)_cfnTake:(NSString *)key
+- (CFNLink *)_cfnTake:(NSString *)key
 {
 	NSURLSession *session = _session;
 	for (;;) {
-		CFNIdle *idle;
+		CFNLink *link;
 		@synchronized (session) {
 			NSMutableArray *a = session->_idle[key];
-			idle = a.lastObject;
-			if (idle)
+			link = a.lastObject;
+			if (link)
 				[a removeLastObject];
 		}
-		if (!idle || (CFAbsoluteTimeGetCurrent() - idle->since < 60 && CFReadStreamGetStatus(idle->in) == kCFStreamStatusOpen && !CFReadStreamHasBytesAvailable(idle->in)
-				&& CFWriteStreamGetStatus(idle->out) == kCFStreamStatusOpen))
-			return idle;
+		if (!link || (CFAbsoluteTimeGetCurrent() - link->since < 60 && [link status] == kCFStreamStatusOpen && ![link hasBytes]))
+			return link;
 	}
 }
 
-- (void)_cfnKeep:(CFReadStreamRef)in write:(CFWriteStreamRef)out for:(NSString *)key
+- (void)_cfnKeep:(CFNLink *)link for:(NSString *)key
 {
-	CFNIdle *idle = [CFNIdle new];
-	idle->in = in;
-	idle->out = out;
-	idle->since = CFAbsoluteTimeGetCurrent();
+	link->since = CFAbsoluteTimeGetCurrent();
 	NSURLSession *session = _session;
 	@synchronized (session) {
 		NSMutableArray *a = session->_idle[key];
 		if (!a)
 			session->_idle[key] = a = [NSMutableArray array];
-		[a addObject:idle];
+		[a addObject:link];
 	}
 }
 
@@ -1805,6 +1802,10 @@ static BOOL storable(NSHTTPURLResponse *r)
 	if (!code && !_handler) {
 		if (!_responded && _kind != KIND_DOWNLOAD && [delegate respondsToSelector:@selector(URLSession:dataTask:didReceiveResponse:completionHandler:)]) {
 			__block NSURLSessionResponseDisposition what = NSURLSessionResponseAllow;
+			/* a body that was waited for is counted once the delegate has let it through */
+			int64_t all = _received;
+			if (_streams)
+				_received = 0;
 			dispatch_semaphore_t done = dispatch_semaphore_create(0);
 			[session->_queue addOperationWithBlock:^{
 				[delegate URLSession:session dataTask:(NSURLSessionDataTask *)self didReceiveResponse:response completionHandler:^(NSURLSessionResponseDisposition d) {
@@ -1818,6 +1819,8 @@ static BOOL storable(NSHTTPURLResponse *r)
 				_cancelled = 1;
 				_received = 0;
 			}
+			if (!code)
+				_received = all;
 		}
 		if (!code && !_responded && _kind != KIND_DOWNLOAD && data.length && [delegate respondsToSelector:@selector(URLSession:dataTask:didReceiveData:)])
 			[self _cfnOnQueue:^{ [delegate URLSession:session dataTask:(NSURLSessionDataTask *)self didReceiveData:data]; }];
@@ -1910,6 +1913,7 @@ static NSURLSession *sharedSession;
 		_tasks = [NSMutableArray array];
 		_known = [NSMutableArray array];
 		_clients = [NSMutableDictionary dictionary];
+		_certified = [NSMutableSet set];
 		_two = [NSMutableDictionary dictionary];
 		_idle = [NSMutableDictionary dictionary];
 		_slots = [NSMutableDictionary dictionary];
