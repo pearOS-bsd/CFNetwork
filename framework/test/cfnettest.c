@@ -773,6 +773,7 @@ void *serve_pac(void *x) {
 /* ---- CFReadStreamCreateForHTTPRequest */
 static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 static int conns;
+static volatile int quiet;	/* the server prints nothing: its lines would fall anywhere among the client's events */
 /* one connection, any number of requests: the request is printed with its header lines sorted, the User-Agent left out */
 static void *http_conn(void *x) {
 	int c = (int)(long)x, id = ++conns, nreq = 0;
@@ -801,8 +802,8 @@ static void *http_conn(void *x) {
 		while ((l = strtok_r(NULL, "\r\n", &save)) && count < 32)
 			if (strncasecmp(l, "User-Agent:", 11)) lines[count++] = l;
 		qsort(lines, count, sizeof(*lines), by_name);
-		printf("server conn %d request %d: %s\n", id, ++nreq, first);
-		for (int i = 0; i < count; i++) printf("server   %s\n", lines[i]);
+		if (!quiet) printf("server conn %d request %d: %s\n", id, ++nreq, first);
+		for (int i = 0; i < count && !quiet; i++) printf("server   %s\n", lines[i]);
 		if (body) printf("server body %.*s\n", (int)body, b + head);
 		memmove(b, b + head + body, have - head - body);
 		have -= head + body;
@@ -950,6 +951,7 @@ static void cfhttp(void) {
 	}
 	CFReadStreamClose(two[0]); CFReadStreamClose(two[1]);
 	printf("== run loop\n");
+	quiet = 1;
 	CFStreamClientContext ctx = { 0, 0, 0, 0, 0 };
 	in = CFReadStreamCreateForHTTPRequest_(NULL, http_request("GET", "/hello"));
 	CFReadStreamSetClient(in, kCFStreamEventOpenCompleted | kCFStreamEventHasBytesAvailable | kCFStreamEventEndEncountered | kCFStreamEventErrorOccurred, http_event, &ctx);
