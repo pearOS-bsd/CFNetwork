@@ -12,9 +12,9 @@
 
 @interface NSHost () {
 @public
-	NSString *_key;
-	int _kind;	/* 0 this computer, 1 a name, 2 an address */
-	NSArray<NSString *> *_names, *_addresses;
+	NSString *_cfnKey;
+	int _cfnKind;	/* 0 this computer, 1 a name, 2 an address */
+	NSArray<NSString *> *_cfnNames, *_cfnAddresses;
 }
 @end
 
@@ -41,8 +41,8 @@ static void add(NSMutableArray *list, NSString *s)
 - (instancetype)initWithCFNKey:(NSString *)key kind:(int)kind
 {
 	if ((self = [super init])) {
-		_key = [key copy];
-		_kind = kind;
+		_cfnKey = [key copy];
+		_cfnKind = kind;
 	}
 	return self;
 }
@@ -57,10 +57,10 @@ static void add(NSMutableArray *list, NSString *s)
 - (void)_cfnResolve
 {
 	@synchronized (self) {
-		if (_addresses)
+		if (_cfnAddresses)
 			return;
 		NSMutableArray *names = [NSMutableArray new], *addresses = [NSMutableArray new];
-		if (_kind == 0) {
+		if (_cfnKind == 0) {
 			struct ifaddrs *all = NULL;
 			char own[256] = "";
 			gethostname(own, sizeof(own) - 1);
@@ -80,30 +80,30 @@ static void add(NSMutableArray *list, NSString *s)
 						}
 				freeifaddrs(all);
 			}
-		} else if (_key) {
-			struct addrinfo hints = { .ai_socktype = SOCK_STREAM, .ai_flags = _kind == 2 ? AI_NUMERICHOST : 0 }, *found = NULL;
-			if (!getaddrinfo(_key.UTF8String, NULL, &hints, &found)) {
+		} else if (_cfnKey) {
+			struct addrinfo hints = { .ai_socktype = SOCK_STREAM, .ai_flags = _cfnKind == 2 ? AI_NUMERICHOST : 0 }, *found = NULL;
+			if (!getaddrinfo(_cfnKey.UTF8String, NULL, &hints, &found)) {
 				for (struct addrinfo *i = found; i; i = i->ai_next) {
 					add(addresses, numeric(i->ai_addr));
 					add(names, nameOf(i->ai_addr));
 				}
 				freeaddrinfo(found);
-				if (_kind == 1)
-					add(names, _key);
+				if (_cfnKind == 1)
+					add(names, _cfnKey);
 			}
 		}
-		_names = names;
-		_addresses = addresses;
+		_cfnNames = names;
+		_cfnAddresses = addresses;
 	}
 }
 
-- (NSArray<NSString *> *)names { [self _cfnResolve]; return _names; }
-- (NSArray<NSString *> *)addresses { [self _cfnResolve]; return _addresses; }
+- (NSArray<NSString *> *)names { [self _cfnResolve]; return _cfnNames; }
+- (NSArray<NSString *> *)addresses { [self _cfnResolve]; return _cfnAddresses; }
 - (NSString *)name { return self.names.firstObject; }
 - (NSString *)address { return self.addresses.firstObject; }
 - (NSString *)localizedName
 {
-	return _kind == 0 ? CFBridgingRelease(SCDynamicStoreCopyComputerName(NULL, NULL)) : nil;
+	return _cfnKind == 0 ? CFBridgingRelease(SCDynamicStoreCopyComputerName(NULL, NULL)) : nil;
 }
 
 /* hosts that share an address are the same host */

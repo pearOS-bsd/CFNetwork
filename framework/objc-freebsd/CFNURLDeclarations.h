@@ -343,4 +343,56 @@ extern NSString *const NSURLCredentialStorageChangedNotification;
 - (BOOL)download:(NSURLDownload *)download canAuthenticateAgainstProtectionSpace:(NSURLProtectionSpace *)space;
 @end
 
+/* NSHost, NSNetService, NSNetServiceBrowser */
+#import <Foundation/NSTimer.h>
+@class NSHost, NSNetService, NSNetServiceBrowser, NSInputStream, NSOutputStream, NSRunLoop;
+typedef NSUInteger NSNetServiceOptions;
+enum { NSNetServiceNoAutoRename = 1, NSNetServiceListenForConnections = 2 };
+enum { NSNetServicesUnknownError = -72000, NSNetServicesActivityInProgress = -72003, NSNetServicesTimeoutError = -72007 };
+
+@interface NSTimer (CFNBlocks)
++ (NSTimer *)timerWithTimeInterval:(NSTimeInterval)interval repeats:(BOOL)repeats block:(void (^)(NSTimer *))block;
+@end
+
+@interface NSHost : NSObject
++ (NSHost *)currentHost;
++ (NSHost *)hostWithName:(NSString *)name;
++ (NSHost *)hostWithAddress:(NSString *)address;
+- (BOOL)isEqualToHost:(NSHost *)host;
+- (NSString *)name;
+- (NSArray *)names;
+- (NSString *)address;
+- (NSArray *)addresses;
+- (NSString *)localizedName;
+@end
+
+@protocol NSNetServiceDelegate <NSObject>
+@optional
+- (void)netServiceWillPublish:(NSNetService *)sender;
+- (void)netServiceDidPublish:(NSNetService *)sender;
+- (void)netService:(NSNetService *)sender didNotPublish:(NSDictionary *)error;
+- (void)netServiceWillResolve:(NSNetService *)sender;
+- (void)netServiceDidResolveAddress:(NSNetService *)sender;
+- (void)netService:(NSNetService *)sender didNotResolve:(NSDictionary *)error;
+- (void)netServiceDidStop:(NSNetService *)sender;
+- (void)netService:(NSNetService *)sender didUpdateTXTRecordData:(NSData *)data;
+- (void)netService:(NSNetService *)sender didAcceptConnectionWithInputStream:(NSInputStream *)input outputStream:(NSOutputStream *)output;
+@end
+
+@protocol NSNetServiceBrowserDelegate <NSObject>
+@optional
+- (void)netServiceBrowserWillSearch:(NSNetServiceBrowser *)browser;
+- (void)netServiceBrowserDidStopSearch:(NSNetServiceBrowser *)browser;
+- (void)netServiceBrowser:(NSNetServiceBrowser *)browser didNotSearch:(NSDictionary *)error;
+- (void)netServiceBrowser:(NSNetServiceBrowser *)browser didFindService:(NSNetService *)service moreComing:(BOOL)more;
+- (void)netServiceBrowser:(NSNetServiceBrowser *)browser didRemoveService:(NSNetService *)service moreComing:(BOOL)more;
+- (void)netServiceBrowser:(NSNetServiceBrowser *)browser didFindDomain:(NSString *)domain moreComing:(BOOL)more;
+- (void)netServiceBrowser:(NSNetServiceBrowser *)browser didRemoveDomain:(NSString *)domain moreComing:(BOOL)more;
+@end
+
+@interface NSNetService : NSObject
+@end
+@interface NSNetServiceBrowser : NSObject
+@end
+
 #endif

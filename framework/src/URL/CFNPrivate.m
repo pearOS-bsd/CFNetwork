@@ -86,7 +86,8 @@ Boolean _CFN_isSafeRequestForBackgroundDownload(NSURLRequest *request)
 /* the first 8 bytes of the SHA-1 of the two, in hex: the name nsurlsessiond gives a download's file */
 NSString *destinationURLFragment(NSURLRequest *request, NSString *prefix)
 {
-	const char *s = [NSString stringWithFormat:@"%@%@", prefix, request.URL].UTF8String;
+	NSString *both = [NSString stringWithFormat:@"%@%@", prefix, request.URL];
+	const char *s = both.UTF8String;
 	unsigned char digest[CC_SHA1_DIGEST_LENGTH];
 	CC_SHA1(s, (CC_LONG)strlen(s), digest);
 	NSMutableString *hex = [NSMutableString stringWithCapacity:40];

@@ -31,7 +31,6 @@
 #include "CFHTTPInternal.h"
 #include <CFNetwork/CFHTTPConnectionPriv.h>
 #include <CoreFoundation/CFStreamPriv.h>
-#include <CoreFoundation/CFBundlePriv.h>
 #include <CFNetwork/CFSocketStreamPriv.h>
 #if defined(__MACH__)
 #include <SystemConfiguration/SCSchemaDefinitions.h> /* For the HTTP proxy keys */
