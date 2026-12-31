@@ -375,7 +375,7 @@ static NSURLProtectionSpace *keySpace(NSDictionary *item)
 	@synchronized (self) {
 		NSMutableDictionary *all = [NSMutableDictionary dictionary];
 		if (_keychain)
-			for (NSDictionary *item in keyAttributes(@{(__bridge id)kSecClass: (__bridge id)kSecClassInternetPassword, (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny})) {
+			for (NSDictionary *item in keyAttributes(@{(__bridge id)kSecClass: (__bridge id)kSecClassInternetPassword})) {
 				NSURLProtectionSpace *space = keySpace(item);
 				NSURLCredential *c = space ? keyCredential(space, item) : nil;
 				if (!c)
@@ -414,7 +414,10 @@ static NSURLProtectionSpace *keySpace(NSDictionary *item)
 				return c;
 		}
 		NSURLProtectionSpace *k = [self _cfnKey:space];
-		return k ? _defaults[k] : nil;
+		if (!k)
+			return nil;
+		/* in the shared storage the only user of a space is its default */
+		return _defaults[k] ?: _keychain && [_credentials[k] count] == 1 ? [[_credentials[k] allValues] firstObject] : _defaults[k];
 	}
 }
 - (void)_cfnChanged

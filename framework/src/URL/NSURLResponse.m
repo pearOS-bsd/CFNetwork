@@ -81,7 +81,7 @@ static NSString *parameter(NSString *header, NSString *name)
 			name = _url.host;
 	}
 	if (!name.length)
-		name = @"Unknown";
+		return @"Unknown";	/* without an extension (macOS 27 adds one, 26.7.2 does not) */
 	name = [[name stringByReplacingOccurrencesOfString:@"/" withString:@"_"] stringByReplacingOccurrencesOfString:@":" withString:@"_"];
 	while ([name hasPrefix:@"."])
 		name = [name substringFromIndex:1];

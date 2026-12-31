@@ -1,4 +1,5 @@
 #import "CFNLink.h"
+#import "URLInternal.h"
 #import <CFNetwork/CFNetwork.h>
 #import <Security/SecureTransport.h>
 #include <dlfcn.h>
@@ -169,6 +170,18 @@ BOOL CFNTLSAvailable(void)
 		}
 		p_BIO_write(_from, buf, (int)r);
 	}
+	/* a tunnel the proxy refuses: the stream says so only in the answer it keeps */
+	if (!_shaken) {
+		CFHTTPMessageRef answer = (CFHTTPMessageRef)CFReadStreamCopyProperty(in, kCFStreamPropertyCONNECTResponse);
+		if (answer) {
+			BOOL refused = CFHTTPMessageIsHeaderComplete(answer) && CFHTTPMessageGetResponseStatusCode(answer) / 100 != 2;
+			CFRelease(answer);
+			if (refused) {
+				[self _fail:errSSLClosedAbort];
+				return;
+			}
+		}
+	}
 	/* the handshake starts once the socket is there */
 	CFStreamStatus o = CFWriteStreamGetStatus(out);
 	if (o == kCFStreamStatusError) {
@@ -176,8 +189,11 @@ BOOL CFNTLSAvailable(void)
 		_why = CFWriteStreamGetError(out);
 		return;
 	}
-	if (o == kCFStreamStatusNotOpen || o == kCFStreamStatusOpening)
+	if (o == kCFStreamStatusNotOpen || o == kCFStreamStatusOpening) {
+		if (closed)
+			[self _fail:errSSLClosedAbort];
 		return;
+	}
 	if (!_shaken) {
 		p_ERR_clear_error();
 		int r = p_SSL_do_handshake(_ssl);
