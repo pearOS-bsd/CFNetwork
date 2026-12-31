@@ -2,6 +2,8 @@
  * the names PEAR... (test/run-url.sh), so that both can live in one process.  The output of the two runs must be equal. */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
+#include <netinet/in.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1930,6 +1932,90 @@ static void stream(void)
 	[s invalidateAndCancel];
 }
 
+/* ---- the private functions programs of macOS import */
+static void *priv(const char *name)
+{
+	static void *system;
+	if (!system)
+		system = dlopen("/System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork", RTLD_NOW);
+	void *f = dlsym(ours ? RTLD_MAIN_ONLY : system, name);
+	if (!f) { printf("no function %s\n", name); exit(1); }
+	return f;
+}
+
+static void private(void)
+{
+	Boolean (*safe)(id) = priv("_CFN_isSafeRequestForBackgroundDownload");
+	NSString *(*fragment)(id, NSString *) = priv("destinationURLFragment");
+	long long (*size)(id) = priv("estimatedPropertyListSize");
+	for (NSString *u in @[@"http://a.example/x", @"HTTPS://a.example/", @"ftp://a.example/", @"file:///tmp/x", @"data:,a"]) {
+		NSURLRequest *r = [C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:u]];
+		P(@"safe %d fragment %@ %@", safe(r), fragment(r, @"prefix"), fragment(r, @""));
+	}
+	P(@"size %lld %lld %lld %lld", size(@"abc"), size([NSData dataWithBytes:"12345" length:5]), size(@7), size([NSDate date]));
+	P(@"size %lld %lld %lld %lld %lld", size(@[@"ab", @[@1, @"c"]]), size(@{@"key": @"value", @"k": @{}}), size([NSSet setWithObject:@"abc"]), size([NSNull null]), size(nil));
+
+	NSMutableURLRequest *m = [C(@"NSMutableURLRequest") requestWithURL:U(@"/private")];
+	void (*pipeline)(id, Boolean, Boolean) = priv("CFURLRequestSetShouldPipelineHTTP");
+	pipeline(m, 1, 0);
+	P(@"pipelining %d", m.HTTPShouldUsePipelining);
+	void (*property)(id, NSString *, id) = priv("_CFURLRequestSetProtocolProperty");
+	property(m, @"mine", @"value");
+	property(m, @"_kCFHTTPCookiePolicyPropertySiteForCookies", [NSURL URLWithString:@"http://site.example/"]);
+	P(@"property %@ %@", [C(@"NSURLProtocol") propertyForKey:@"mine" inRequest:m], [C(@"NSURLProtocol") propertyForKey:@"_kCFHTTPCookiePolicyPropertySiteForCookies" inRequest:m]);
+	property(m, @"mine", nil);
+	P(@"property %@", [C(@"NSURLProtocol") propertyForKey:@"mine" inRequest:m]);
+	void (*types)(id, uint64_t) = priv("_CFURLRequestSetAllowedProtocolTypes");
+	void (*probe)(id, Boolean) = priv("_CFURLRequestSetShouldSkipPipelineProbe");
+	void (*nonidempotent)(id, Boolean) = priv("_CFURLRequestSetShouldPipelineNonIdempotentHTTP");
+	types(m, 1); probe(m, 1); nonidempotent(m, 1);
+	P(@"still %@ %@", m.HTTPMethod, m.URL.path);
+
+	CFDataRef (*peer)(id) = priv("CFURLResponseCopyPeerAddress");
+	CFTypeRef (*message)(id) = priv("CFURLResponseGetHTTPResponse");
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	NSURLSession *s = fresh_(0);
+	[[s dataTaskWithURL:U(@"/conn/a") completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+		NSData *address = CFBridgingRelease(peer(r));
+		const struct sockaddr_in *a = address.bytes;
+		P(@"peer %lu bytes family %d address %08x port ok %d", (unsigned long)address.length, a ? a->sin_family : -1, a ? ntohl(a->sin_addr.s_addr) : 0, a && ntohs(a->sin_port) == U(@"/").port.intValue);
+		CFTypeRef h = message(r);
+		CFIndex (*status)(CFTypeRef) = priv("CFHTTPMessageGetResponseStatusCode");
+		CFStringRef (*header)(CFTypeRef, CFStringRef) = priv("CFHTTPMessageCopyHeaderFieldValue");
+		P(@"message %d status %ld length %@", h != NULL, h ? status(h) : 0, h ? CFBridgingRelease(header(h, CFSTR("content-length"))) : nil);
+		dispatch_semaphore_signal(done);
+	}] resume];
+	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+	NSURLResponse *plain = [[C(@"NSURLResponse") alloc] initWithURL:U(@"/x") MIMEType:@"text/plain" expectedContentLength:1 textEncodingName:nil];
+	CFDataRef none = peer(plain);
+	P(@"plain peer %d", none != NULL);
+
+	CFTypeRef (*fromName)(CFAllocatorRef, NSString *) = priv("_CFNetServiceCreateFromServiceName");
+	CFTypeRef (*fromURL)(CFAllocatorRef, NSURL *) = priv("_CFNetServiceCreateFromURL");
+	/* the object is the implementation's own, so are the functions that read it */
+	NSString *(*getName)(CFTypeRef) = priv("CFNetServiceGetName"), *(*getType)(CFTypeRef) = priv("CFNetServiceGetType"), *(*getDomain)(CFTypeRef) = priv("CFNetServiceGetDomain");
+	SInt32 (*getPort)(CFTypeRef) = priv("CFNetServiceGetPortNumber");
+	for (NSString *n in @[@"Printer._ipp._tcp.local.", @"A\\.B\\032C._http._tcp.local", @"x._ftp._tcp.", @"x._ftp._tcp", @"nothing", @"_http._tcp.local.", @"a.b.c.d", @""]) {
+		CFTypeRef v = fromName(NULL, n);
+		if (!v) { P(@"service of %@: none", n); continue; }
+		P(@"service of %@: name %@ type %@ domain %@ port %d", n, getName(v), getType(v), getDomain(v), (int)getPort(v));
+		CFRelease(v);
+	}
+	for (NSString *u in @[@"ipp://Printer._ipp._tcp.local./queue", @"http://example.com/", @"file:///x"]) {
+		CFTypeRef v = fromURL(NULL, [NSURL URLWithString:u]);
+		if (!v) { P(@"service of %@: none", u); continue; }
+		P(@"service of %@: name %@ type %@ domain %@", u, getName(v), getType(v), getDomain(v));
+		CFRelease(v);
+	}
+
+	CFTypeRef (*storage)(CFAllocatorRef, NSURL *, CFTypeRef) = priv("CFHTTPCookieStorageCreateFromFile");
+	void (*schedule)(CFTypeRef, CFRunLoopRef, CFStringRef) = priv("CFHTTPCookieStorageScheduleWithRunLoop");
+	NSURL *file = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"private-%d.binarycookies", ours]]];
+	CFTypeRef j = storage(NULL, file, NULL);
+	schedule(j, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+	P(@"storage %d", j != NULL);
+}
+
 /* ---- NSNetService, NSNetServiceBrowser: a service of this run is published, found, resolved and watched on this computer */
 @interface Net : NSObject <NSNetServiceDelegate, NSNetServiceBrowserDelegate> {
 @public
@@ -2106,7 +2192,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }, @"private": ^{ private(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

@@ -4,6 +4,7 @@
  * challenges, background sessions, streamed bodies, WebSocket tasks.  Ours, BSD-2-Clause.
  */
 #import "URLInternal.h"
+#include <sys/socket.h>
 #import <CFNetwork/CFNetwork.h>
 #import <Security/Security.h>
 #import <Security/SecureTransport.h>
@@ -155,6 +156,7 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	NSString *_description;
 	NSMutableArray *_known;	/* CFNKnown */
 	NSMutableDictionary *_clients;	/* "host:port" -> the certificates sent to it, or NSNull: none, as answered */
+	NSMutableDictionary *_peers;	/* key of a connection -> the address the server has */
 	NSMutableSet *_certified;	/* "host:port" of the servers that ask for a certificate */
 	NSMutableDictionary *_two;	/* "host:port" and the proxy -> CFNH2, the HTTP/2 connections */
 	NSMutableDictionary *_idle;	/* server and proxy -> CFNLink, the HTTP/1.1 connections kept open */
@@ -192,6 +194,7 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	/* a delegate is given the body as it comes */
 	BOOL _streams, _responded, _given;	/* _given: the program's own Authorization */
 	NSHTTPURLResponse *_early;		/* the response the delegate already has */
+	NSData *_peer;			/* where the server answered from */
 	NSUInteger _taken, _shown;		/* body bytes used up, and given to the delegate */
 	z_stream *_z;
 	BOOL _deflated;
@@ -360,6 +363,23 @@ static void streamsTo(NSString *host, UInt32 port, CFReadStreamRef *in, CFWriteS
 		info[NSUnderlyingErrorKey] = [NSError errorWithDomain:(__bridge NSString *)kCFErrorDomainCFNetwork code:code userInfo:under];
 	}
 	return [NSError errorWithDomain:NSURLErrorDomain code:code userInfo:info];
+}
+
+- (void)_cfnSeePeer:(CFReadStreamRef)in key:(NSString *)key
+{
+	CFDataRef handle = in ? CFReadStreamCopyProperty(in, kCFStreamPropertySocketNativeHandle) : NULL;
+	if (handle) {
+		struct sockaddr_storage a;
+		socklen_t length = sizeof(a);
+		int fd = *(const CFSocketNativeHandle *)CFDataGetBytePtr(handle);
+		if (!getpeername(fd, (struct sockaddr *)&a, &length))
+			_peer = [NSData dataWithBytes:&a length:length];
+		CFRelease(handle);
+	}
+	@synchronized (_session) {
+		if (_peer)
+			_session->_peers[key] = _peer;
+	}
 }
 
 - (NSInteger)_cfnStreamCode:(CFStreamError)e connected:(BOOL)connected
@@ -721,6 +741,7 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 	if (q.HTTPShouldHandleCookies && config->_setCookies && config->_cookies)
 		[config->_cookies setCookies:[NSHTTPCookie cookiesWithResponseHeaderFields:headers forURL:q.URL] forURL:q.URL mainDocumentURL:q.mainDocumentURL ?: q.URL];
 	_response = _early;
+	CFNSetPeerAddress(_early, _peer);
 	_expectedReceive = _early.expectedContentLength;
 	if (_kind != KIND_DOWNLOAD && [delegate respondsToSelector:@selector(URLSession:dataTask:didReceiveResponse:completionHandler:)]) {
 		__block NSURLSessionResponseDisposition what = NSURLSessionResponseAllow;
@@ -953,6 +974,9 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 	c.link = [self _cfnTake:key];
 	if (c.link) {
 		c.connected = reused = YES;
+		@synchronized (_session) {
+			_peer = _session->_peers[key];
+		}
 		goto send;
 	}
 	if (absolute)
@@ -1029,6 +1053,7 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 			if ((error = [self _cfnWait:&c]))
 				goto out;
 		}
+		[self _cfnSeePeer:in key:key];
 		CFTypeRef trust = own ? [c.link copyTrust:host] : CFReadStreamCopyProperty(in, kCFStreamPropertySSLPeerTrust);
 		if (!trust) {
 			error = NSURLErrorSecureConnectionFailed;
@@ -1071,6 +1096,7 @@ send:
 		if (body.length && (error = [self _cfnSend:&c bytes:body.bytes length:body.length]))
 			goto out;
 		_sent = body.length;
+		[self _cfnSeePeer:c.link->in key:key];	/* the request is out: the socket is connected */
 
 		NSMutableData *in = [NSMutableData data];
 		BOOL end = NO;
@@ -1779,6 +1805,7 @@ static BOOL storable(NSHTTPURLResponse *r)
 	NSCachedURLResponse *offer = nil;
 	if (!code) {
 		_response = response;
+		CFNSetPeerAddress(response, _peer);
 		_expectedReceive = response.expectedContentLength;
 		_received = fromCache || _streams ? data.length : wire;
 		BOOL kept = protocol ? offerIt : response.statusCode == 200 || storable(response);
@@ -1914,6 +1941,7 @@ static NSURLSession *sharedSession;
 		_tasks = [NSMutableArray array];
 		_known = [NSMutableArray array];
 		_clients = [NSMutableDictionary dictionary];
+		_peers = [NSMutableDictionary dictionary];
 		_certified = [NSMutableSet set];
 		_two = [NSMutableDictionary dictionary];
 		_idle = [NSMutableDictionary dictionary];

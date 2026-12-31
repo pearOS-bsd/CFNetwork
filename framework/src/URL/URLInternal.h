@@ -40,6 +40,7 @@ NSString *CFNCanonicalHeader(NSString *name);
 @interface NSURLRequest (CFNInternal)
 - (id)_cfnProperty:(NSString *)key;
 - (void)_cfnSetProperty:(id)value forKey:(NSString *)key;
+- (void)_cfnSetPipelining:(BOOL)v;
 @end
 
 @interface _NSURLAppSSOProtocol : NSURLProtocol
@@ -98,3 +99,6 @@ extern const CFStringRef kCFStreamPropertySSLContext;
 enum { CFN_HTTP_PROXY_FAILURE = 306, CFN_HTTPS_PROXY_FAILURE = 310 };
 /* -_cfnExchange: connect again, with the certificate the server asked for */
 enum { CFN_AGAIN = -2000000 };
+
+/* CFNPrivate.m */
+void CFNSetPeerAddress(NSURLResponse *response, NSData *peer);

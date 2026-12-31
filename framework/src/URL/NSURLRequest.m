@@ -104,6 +104,7 @@ static void copyInto(NSURLRequest *to, NSURLRequest *from)
 	return r;
 }
 
+- (void)_cfnSetPipelining:(BOOL)v { _pipelining = v; }
 - (id)_cfnProperty:(NSString *)key { return _properties[key]; }
 - (void)_cfnSetProperty:(id)value forKey:(NSString *)key
 {
