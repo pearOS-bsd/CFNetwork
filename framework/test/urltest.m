@@ -1939,6 +1939,9 @@ static void *priv(const char *name)
 	if (!system)
 		system = dlopen("/System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork", RTLD_NOW);
 	void *f = dlsym(ours ? RTLD_MAIN_ONLY : system, name);
+	/* a run without CFN_OBJECTS has our classes over the system's C layer */
+	if (!f)
+		f = dlsym(system, name);
 	if (!f) { printf("no function %s\n", name); exit(1); }
 	return f;
 }
