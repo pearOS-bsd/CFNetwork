@@ -137,6 +137,20 @@ BOOL CFNTLSAvailable(void)
 	}
 }
 
+/* The proxy refused the tunnel.  The stream then stays halted and says it can be read and written, but a read or a write of it blocks
+   until the time-out; only the answer it keeps tells.  So: ask the stream what it can do first, then this, and only then read or write. */
+- (BOOL)_refused
+{
+	CFHTTPMessageRef answer = (CFHTTPMessageRef)CFReadStreamCopyProperty(in, kCFStreamPropertyCONNECTResponse);
+	if (!answer)
+		return NO;
+	BOOL refused = CFHTTPMessageIsHeaderComplete(answer) && CFHTTPMessageGetResponseStatusCode(answer) / 100 != 2;
+	CFRelease(answer);
+	if (refused)
+		[self _fail:errSSLClosedAbort];
+	return refused;
+}
+
 /* everything that can be done without waiting */
 - (void)_move
 {
@@ -155,7 +169,10 @@ BOOL CFNTLSAvailable(void)
 			closed = YES;
 			break;
 		}
-		if (!CFReadStreamHasBytesAvailable(in) || _clear.length > 1 << 18)
+		BOOL has = CFReadStreamHasBytesAvailable(in);
+		if (!_shaken && [self _refused])
+			return;
+		if (!has || _clear.length > 1 << 18)
 			break;
 		uint8_t buf[32768];
 		CFIndex r = CFReadStreamRead(in, buf, sizeof(buf));
@@ -170,18 +187,8 @@ BOOL CFNTLSAvailable(void)
 		}
 		p_BIO_write(_from, buf, (int)r);
 	}
-	/* a tunnel the proxy refuses: the stream says so only in the answer it keeps */
-	if (!_shaken) {
-		CFHTTPMessageRef answer = (CFHTTPMessageRef)CFReadStreamCopyProperty(in, kCFStreamPropertyCONNECTResponse);
-		if (answer) {
-			BOOL refused = CFHTTPMessageIsHeaderComplete(answer) && CFHTTPMessageGetResponseStatusCode(answer) / 100 != 2;
-			CFRelease(answer);
-			if (refused) {
-				[self _fail:errSSLClosedAbort];
-				return;
-			}
-		}
-	}
+	if (!_shaken && [self _refused])
+		return;
 	/* the handshake starts once the socket is there */
 	CFStreamStatus o = CFWriteStreamGetStatus(out);
 	if (o == kCFStreamStatusError) {
@@ -238,8 +245,10 @@ BOOL CFNTLSAvailable(void)
 
 - (BOOL)canWrite
 {
-	if (!_ssl)
-		return CFWriteStreamCanAcceptBytes(out);
+	if (!_ssl) {
+		BOOL can = CFWriteStreamCanAcceptBytes(out);
+		return ![self _refused] && can;
+	}
 	[self _move];
 	return _shaken && !_failed && !_wire.length && CFWriteStreamCanAcceptBytes(out);
 }
@@ -258,8 +267,10 @@ BOOL CFNTLSAvailable(void)
 }
 - (BOOL)hasBytes
 {
-	if (!_ssl)
-		return CFReadStreamHasBytesAvailable(in);
+	if (!_ssl) {
+		BOOL has = CFReadStreamHasBytesAvailable(in);
+		return ![self _refused] && has;
+	}
 	[self _move];
 	return _clear.length || _end;
 }
@@ -275,6 +286,8 @@ BOOL CFNTLSAvailable(void)
 - (CFStreamStatus)status
 {
 	if (!_ssl) {
+		if (_failed)
+			return kCFStreamStatusError;
 		CFStreamStatus r = CFReadStreamGetStatus(in), w = CFWriteStreamGetStatus(out);
 		if (r == kCFStreamStatusError || w == kCFStreamStatusError)
 			return kCFStreamStatusError;

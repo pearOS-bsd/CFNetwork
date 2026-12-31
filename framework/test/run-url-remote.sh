@@ -2,9 +2,9 @@
 # sh framework/test/run-url-remote.sh DIR SSH-COMMAND [SECTION ...]     the test of run-url.sh on a system without compiler and Python (a pearOS machine):
 # DIR holds urltest built on a Mac (BUILD_ONLY=1 sh run-url.sh DIR), PACSupport.js in DIR/Resources if it was built with CFN_OBJECTS.  The servers run here
 # and ssh forwards their ports, so the machine under test reaches them on 127.0.0.1.  SSH-COMMAND takes a shell command and reads standard input,
-# for example "ssh -p 2222 root@localhost".  Output: DIR/SECTION.system (the machine's CFNetwork) and DIR/SECTION.ours.
+# for example "ssh -p 2222 root@localhost".  REMOTE_TMP: a directory of the machine with room (/tmp).  Output: DIR/SECTION.system (the machine's CFNetwork) and DIR/SECTION.ours.
 H="$(cd "$(dirname "$0")" && pwd)"; O="$(cd "${1:?directory with urltest}" && pwd)"; SSH="${2:?ssh command}"; shift 2
-R=/tmp/urltest.$$
+R=${REMOTE_TMP:-/tmp}/urltest.$$
 cd "$O" || exit 1
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=tls.example -addext "subjectAltName=DNS:tls.example,DNS:proxied.example,IP:127.0.0.1" \
 	-addext extendedKeyUsage=serverAuth -keyout key.pem -out cert.pem 2>openssl.log || { cat openssl.log; exit 1; }
