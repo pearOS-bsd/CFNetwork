@@ -1596,7 +1596,15 @@ static void reuse(void)
 			for (NSString *l in [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"])
 				[lines addObject:[[[l componentsSeparatedByString:@" "] subarrayWithRange:NSMakeRange(0, 4)] componentsJoinedByString:@" "]];
 			[lines sortUsingSelector:@selector(compare:)];
-			P(@"-- nine at once, %@ a host:\n%@", n, [lines componentsJoinedByString:@"\n"]);
+			NSMutableArray *connections = [NSMutableArray array];
+			for (NSString *l in lines)
+				[connections addObject:[l componentsSeparatedByString:@" turn"][0]];
+			/* which of two connections is free first is chance: then only how many there were */
+			if (n.intValue == 2)
+				P(@"-- nine at once, 2 a host: %lu requests on %lu connections", (unsigned long)lines.count,
+					(unsigned long)[NSSet setWithArray:connections].count);
+			else
+				P(@"-- nine at once, %@ a host:\n%@", n, [lines componentsJoinedByString:@"\n"]);
 			dispatch_semaphore_signal(done);
 		}] resume];
 		dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
