@@ -1683,6 +1683,13 @@ static void keychain(void)
 	[NSThread sleepForTimeInterval:0.5];
 	items(@"all", KHOST);
 	stored2(@"all");
+	/* only for the session, in a space the keychain has nothing of */
+	[st setCredential:[C(@"NSURLCredential") credentialWithUser:@"gus" password:@"seven" persistence:NSURLCredentialPersistenceForSession] forProtectionSpace:kspace(@"http", @"other", NSURLAuthenticationMethodHTTPBasic)];
+	[st setCredential:[C(@"NSURLCredential") credentialWithUser:@"hal" password:@"eight" persistence:NSURLCredentialPersistencePermanent] forProtectionSpace:kspace(@"http", @"digest", NSURLAuthenticationMethodHTTPDigest)];
+	[st setCredential:[C(@"NSURLCredential") credentialWithUser:@"ida" password:@"nine" persistence:NSURLCredentialPersistenceSynchronizable] forProtectionSpace:kspace(@"http", @"sync", NSURLAuthenticationMethodHTMLForm)];
+	[NSThread sleepForTimeInterval:0.5];
+	items(@"more", KHOST);
+	stored2(@"more");
 	/* a new password for a user there is */
 	[st setCredential:[C(@"NSURLCredential") credentialWithUser:@"alice" password:@"new" persistence:NSURLCredentialPersistencePermanent] forProtectionSpace:basic];
 	[NSThread sleepForTimeInterval:0.5];
