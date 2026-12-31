@@ -238,4 +238,33 @@ extern NSString *const NSURLCredentialStorageChangedNotification;
 - (NSURLSessionDownloadTask *)downloadTaskWithURL:(NSURL *)url completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))handler;
 @end
 
+@interface NSURLConnection : NSObject
++ (BOOL)canHandleRequest:(NSURLRequest *)request;
++ (NSURLConnection *)connectionWithRequest:(NSURLRequest *)request delegate:(id)delegate;
+- (instancetype)initWithRequest:(NSURLRequest *)request delegate:(id)delegate startImmediately:(BOOL)start;
+- (instancetype)initWithRequest:(NSURLRequest *)request delegate:(id)delegate;
+- (NSURLRequest *)originalRequest;
+- (NSURLRequest *)currentRequest;
+- (void)start;
+- (void)cancel;
+- (void)scheduleInRunLoop:(NSRunLoop *)loop forMode:(NSString *)mode;
+- (void)unscheduleFromRunLoop:(NSRunLoop *)loop forMode:(NSString *)mode;
+- (void)setDelegateQueue:(NSOperationQueue *)queue;
++ (NSData *)sendSynchronousRequest:(NSURLRequest *)request returningResponse:(NSURLResponse **)response error:(NSError **)error;
++ (void)sendAsynchronousRequest:(NSURLRequest *)request queue:(NSOperationQueue *)queue completionHandler:(void (^)(NSURLResponse *, NSData *, NSError *))handler;
+@end
+
+@interface NSObject (NSURLConnectionDelegate)
+- (NSURLRequest *)connection:(NSURLConnection *)c willSendRequest:(NSURLRequest *)q redirectResponse:(NSURLResponse *)r;
+- (void)connection:(NSURLConnection *)c didReceiveResponse:(NSURLResponse *)r;
+- (void)connection:(NSURLConnection *)c didReceiveData:(NSData *)d;
+- (void)connection:(NSURLConnection *)c didSendBodyData:(NSInteger)n totalBytesWritten:(NSInteger)t totalBytesExpectedToWrite:(NSInteger)e;
+- (NSCachedURLResponse *)connection:(NSURLConnection *)c willCacheResponse:(NSCachedURLResponse *)r;
+- (void)connectionDidFinishLoading:(NSURLConnection *)c;
+- (void)connection:(NSURLConnection *)c didFailWithError:(NSError *)e;
+- (void)connection:(NSURLConnection *)c willSendRequestForAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch;
+- (BOOL)connection:(NSURLConnection *)c canAuthenticateAgainstProtectionSpace:(NSURLProtectionSpace *)space;
+- (void)connection:(NSURLConnection *)c didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch;
+@end
+
 #endif

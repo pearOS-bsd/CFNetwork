@@ -36,7 +36,7 @@ run() {
 }
 SSH_PROG=${SSH%% *}; SSH_REST=${SSH#* }; [ "$SSH_REST" = "$SSH" ] && SSH_REST=
 bad=0; n=0
-for s in ${*:-request response cookie storage stored session delegate cache cached tls proxy auth cert h2}; do
+for s in ${*:-request response cookie storage stored session delegate cache cached tls proxy auth cert h2 connection}; do
 	for w in system ours; do
 		case $s in stored|cached) ;; *) n=$((n + 1)); eval home_$w=home-$w.$n ;; esac
 		eval h=\$home_$w

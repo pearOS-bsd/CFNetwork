@@ -912,6 +912,198 @@ static void two(void)
 	[s finishTasksAndInvalidate];
 }
 
+/* ---- NSURLConnection */
+@interface Conn : NSObject
+@property (strong) NSString *how;	/* of an authentication question: "modern", "legacy", "none" */
+@property (strong) NSArray *answers;
+@property NSUInteger next;
+@property BOOL finished, refuse;
+@end
+@implementation Conn
+- (NSString *)where { return [NSThread isMainThread] ? @"main" : @"other"; }
+- (NSURLRequest *)connection:(NSURLConnection *)c willSendRequest:(NSURLRequest *)q redirectResponse:(NSURLResponse *)r
+{
+	P(@"willSendRequest %@ %@ after %ld %@", q.HTTPMethod, portless(q.URL.absoluteString), (long)((NSHTTPURLResponse *)r).statusCode, self.where);
+	return self.refuse && r ? nil : q;
+}
+- (void)connection:(NSURLConnection *)c didReceiveResponse:(NSURLResponse *)r
+{
+	P(@"didReceiveResponse %ld %lld %@ %@", (long)((NSHTTPURLResponse *)r).statusCode, r.expectedContentLength, portless(r.URL.absoluteString), self.where);
+}
+- (void)connection:(NSURLConnection *)c didReceiveData:(NSData *)d
+{
+	P(@"didReceiveData [%@] %@", d.length > 200 ? @"long" : portless([[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding]), self.where);
+}
+- (void)connection:(NSURLConnection *)c didSendBodyData:(NSInteger)n totalBytesWritten:(NSInteger)t totalBytesExpectedToWrite:(NSInteger)e
+{
+	P(@"didSendBodyData %ld of %ld", (long)t, (long)e);
+}
+- (NSCachedURLResponse *)connection:(NSURLConnection *)c willCacheResponse:(NSCachedURLResponse *)r
+{
+	P(@"willCacheResponse %lu bytes %@", (unsigned long)r.data.length, self.where);
+	return r;
+}
+- (void)connectionDidFinishLoading:(NSURLConnection *)c
+{
+	P(@"didFinishLoading %@ request %@", self.where, portless(c.currentRequest.URL.absoluteString));
+	self.finished = YES;
+}
+- (void)connection:(NSURLConnection *)c didFailWithError:(NSError *)e
+{
+	P(@"didFailWithError %@", self.where);
+	errDetail(e);
+	self.finished = YES;
+}
+- (BOOL)respondsToSelector:(SEL)s
+{
+	NSString *n = NSStringFromSelector(s);
+	if ([n isEqual:@"connection:willSendRequestForAuthenticationChallenge:"]) return [self.how isEqual:@"modern"];
+	if ([n hasSuffix:@"AuthenticationChallenge:"] || [n isEqual:@"connection:canAuthenticateAgainstProtectionSpace:"]) return [self.how isEqual:@"legacy"];
+	return [super respondsToSelector:s];
+}
+- (void)answer:(NSURLAuthenticationChallenge *)ch
+{
+	NSString *a = self.next < self.answers.count ? self.answers[self.next++] : @"default";
+	P(@"  failures %ld proposed %@ sender %d -> %@", (long)ch.previousFailureCount, ch.proposedCredential.user, ch.sender != nil, a);
+	if ([a isEqual:@"default"]) [ch.sender performDefaultHandlingForAuthenticationChallenge:ch];
+	else if ([a isEqual:@"cancel"]) [ch.sender cancelAuthenticationChallenge:ch];
+	else if ([a isEqual:@"without"]) [ch.sender continueWithoutCredentialForAuthenticationChallenge:ch];
+	else if ([a isEqual:@"reject"]) [ch.sender rejectProtectionSpaceAndContinueWithChallenge:ch];
+	else {
+		NSArray *k = [a componentsSeparatedByString:@":"];
+		[ch.sender useCredential:[C(@"NSURLCredential") credentialWithUser:k[0] password:k[1] persistence:[k[2] intValue]] forAuthenticationChallenge:ch];
+	}
+}
+- (void)connection:(NSURLConnection *)c willSendRequestForAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch
+{
+	P(@"willSendRequestForAuthenticationChallenge %@ %@", ch.protectionSpace.authenticationMethod, self.where);
+	if ([ch.protectionSpace.authenticationMethod isEqual:NSURLAuthenticationMethodServerTrust]) {
+		[ch.sender useCredential:[C(@"NSURLCredential") credentialForTrust:ch.protectionSpace.serverTrust] forAuthenticationChallenge:ch];
+		return;
+	}
+	[self answer:ch];
+}
+- (BOOL)connection:(NSURLConnection *)c canAuthenticateAgainstProtectionSpace:(NSURLProtectionSpace *)p
+{
+	P(@"canAuthenticate %@", p.authenticationMethod);
+	return YES;
+}
+- (void)connection:(NSURLConnection *)c didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch
+{
+	P(@"didReceiveAuthenticationChallenge %@ %@", ch.protectionSpace.authenticationMethod, self.where);
+	if ([ch.protectionSpace.authenticationMethod isEqual:NSURLAuthenticationMethodServerTrust]) {
+		[ch.sender useCredential:[C(@"NSURLCredential") credentialForTrust:ch.protectionSpace.serverTrust] forAuthenticationChallenge:ch];
+		return;
+	}
+	[self answer:ch];
+}
+@end
+
+static void spin(Conn *d, double limit)
+{
+	NSDate *until = [NSDate dateWithTimeIntervalSinceNow:limit];
+	while (!d.finished && until.timeIntervalSinceNow > 0)
+		[[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+}
+
+static void load(NSString *title, NSURLRequest *q, NSString *how, NSArray *answers, BOOL refuse)
+{
+	Conn *d = [Conn new];
+	d.how = how;
+	d.answers = answers;
+	d.refuse = refuse;
+	P(@"== %@ %@", title, portless(q.URL.absoluteString));
+	NSURLConnection *c = [[C(@"NSURLConnection") alloc] initWithRequest:q delegate:d];
+	P(@"made %d original %@", c != nil, portless(c.originalRequest.URL.absoluteString));
+	spin(d, 15);
+}
+
+static void synchronous(NSURLRequest *q)
+{
+	NSURLResponse *r = nil;
+	NSError *e = nil;
+	NSData *data = [C(@"NSURLConnection") sendSynchronousRequest:q returningResponse:&r error:&e];
+	P(@"== synchronous %@", portless(q.URL.absoluteString));
+	errDetail(e);
+	P(@"status %ld data %d [%@]", (long)((NSHTTPURLResponse *)r).statusCode, data != nil, data.length > 200 ? @"long" : portless([[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding]));
+}
+
+static void connection(void)
+{
+	[[C(@"NSURLCache") sharedURLCache] removeAllCachedResponses];
+	P(@"can %d %d %d", [C(@"NSURLConnection") canHandleRequest:M(@"/hello", @"GET", nil)],
+		[C(@"NSURLConnection") canHandleRequest:[C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:@"gopher://x/"]]],
+		[C(@"NSURLConnection") canHandleRequest:M(@"/x", @"POST", nil)]);
+	load(@"plain", M(@"/hello", @"GET", nil), @"none", nil, NO);
+	load(@"post", M(@"/echo", @"POST", @"the body"), @"none", nil, NO);
+	load(@"redirect", M(@"/redirect", @"GET", nil), @"none", nil, NO);
+	load(@"redirect refused", M(@"/redirect", @"GET", nil), @"none", nil, YES);
+	load(@"refused", [C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:@"http://127.0.0.1:1/"]], @"none", nil, NO);
+	load(@"no handling", M(@"/basic", @"GET", nil), @"none", nil, NO);
+	load(@"modern", M(@"/basic", @"GET", nil), @"modern", @[@"alice:no:0", @"alice:secret:0"], NO);
+	load(@"modern default", M(@"/basic", @"GET", nil), @"modern", @[@"default"], NO);
+	load(@"modern without", M(@"/basic", @"GET", nil), @"modern", @[@"without"], NO);
+	load(@"modern cancel", M(@"/basic", @"GET", nil), @"modern", @[@"cancel"], NO);
+	load(@"modern reject", M(@"/both", @"GET", nil), @"modern", @[@"reject", @"alice:secret:0"], NO);
+	load(@"legacy", M(@"/basic", @"GET", nil), @"legacy", @[@"alice:secret:0"], NO);
+	load(@"legacy cancel", M(@"/basic", @"GET", nil), @"legacy", @[@"cancel"], NO);
+	load(@"legacy without", M(@"/basic", @"GET", nil), @"legacy", @[@"without"], NO);
+	NSString *secure = [NSString stringWithFormat:@"https://127.0.0.1:%d/hello", tlsPort];
+	load(@"untrusted", [C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:secure]], @"none", nil, NO);
+	load(@"trusted by modern", [C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:secure]], @"modern", nil, NO);
+	/* another name of the server: the connection that was trusted above is not used again */
+	load(@"trusted by legacy", [C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:[secure stringByReplacingOccurrencesOfString:@"127.0.0.1" withString:@"localhost"]]], @"legacy", nil, NO);
+
+	synchronous(M(@"/hello", @"GET", nil));
+	synchronous(M(@"/redirect", @"GET", nil));
+	synchronous(M(@"/basic", @"GET", nil));
+	synchronous([C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:@"http://127.0.0.1:1/"]]);
+
+	__block BOOL asked = NO;
+	[C(@"NSURLConnection") sendAsynchronousRequest:M(@"/basic", @"GET", nil) queue:[NSOperationQueue new] completionHandler:^(NSURLResponse *r, NSData *data, NSError *e) {
+		P(@"== asynchronous with a password wanted: %ld data %d", (long)((NSHTTPURLResponse *)r).statusCode, data != nil);
+		errDetail(e);
+		asked = YES;
+	}];
+	while (!asked)
+		usleep(10000);
+
+	__block BOOL done = NO;
+	NSOperationQueue *queue = [NSOperationQueue new];
+	queue.name = @"mine";
+	[C(@"NSURLConnection") sendAsynchronousRequest:M(@"/hello", @"GET", nil) queue:queue completionHandler:^(NSURLResponse *r, NSData *data, NSError *e) {
+		P(@"== asynchronous on %@: %ld [%@] error %d", NSOperationQueue.currentQueue.name, (long)((NSHTTPURLResponse *)r).statusCode,
+			[[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding], e != nil);
+		done = YES;
+	}];
+	while (!done)
+		usleep(10000);
+
+	/* not started until asked, on a queue, cancelled */
+	Conn *d = [Conn new];
+	d.how = @"none";
+	NSURLConnection *c = [[C(@"NSURLConnection") alloc] initWithRequest:M(@"/hello", @"GET", nil) delegate:d startImmediately:NO];
+	spin(d, 0.5);
+	P(@"== started late, finished before %d", d.finished);
+	[c start];
+	spin(d, 15);
+	d = [Conn new];
+	d.how = @"none";
+	c = [[C(@"NSURLConnection") alloc] initWithRequest:M(@"/hello", @"GET", nil) delegate:d startImmediately:NO];
+	[c setDelegateQueue:queue];
+	P(@"== on a queue");
+	[c start];
+	while (!d.finished)
+		usleep(10000);
+	d = [Conn new];
+	d.how = @"none";
+	c = [[C(@"NSURLConnection") alloc] initWithRequest:M(@"/hello", @"GET", nil) delegate:d];
+	P(@"== cancelled at once");
+	[c cancel];
+	spin(d, 1);
+	P(@"finished %d", d.finished);
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -921,7 +1113,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

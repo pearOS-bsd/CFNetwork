@@ -1336,6 +1336,10 @@ static BOOL storable(NSHTTPURLResponse *r)
 		}
 		if (code)
 			break;
+		if (body.length && [delegate respondsToSelector:@selector(URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:)]) {
+			int64_t all = body.length;
+			[session->_queue addOperationWithBlock:^{ [delegate URLSession:session task:self didSendBodyData:all totalBytesSent:all totalBytesExpectedToSend:all]; }];
+		}
 		NSHTTPCookieStorage *jar = config->_cookies;
 		if (q.HTTPShouldHandleCookies && config->_setCookies && jar)
 			[jar setCookies:[NSHTTPCookie cookiesWithResponseHeaderFields:response.allHeaderFields forURL:q.URL] forURL:q.URL mainDocumentURL:q.mainDocumentURL ?: q.URL];
@@ -1394,13 +1398,17 @@ static BOOL storable(NSHTTPURLResponse *r)
 	if (!code && _cancelled)
 		code = NSURLErrorCancelled;
 
+	NSCachedURLResponse *offer = nil;
 	if (!code) {
 		_response = response;
 		_expectedReceive = response.expectedContentLength;
 		_received = fromCache ? data.length : wire;
-		if (!fromCache && get && _kind != KIND_DOWNLOAD && storable(response)) {
+		if (!fromCache && get && _kind != KIND_DOWNLOAD && (response.statusCode == 200 || storable(response))) {
 			NSCachedURLResponse *c = [[NSCachedURLResponse alloc] initWithResponse:response data:data];
-			[config->_cache storeCachedResponse:c forRequest:q];
+			if (!_handler && [delegate respondsToSelector:@selector(URLSession:dataTask:willCacheResponse:completionHandler:)])
+				offer = c;	/* the delegate has a word, after it has had the data: also about an answer that will not be kept */
+			else if (storable(response))
+				[config->_cache storeCachedResponse:c forRequest:q];
 		}
 	}
 
@@ -1432,6 +1440,19 @@ static BOOL storable(NSHTTPURLResponse *r)
 		}
 		if (!code && _kind != KIND_DOWNLOAD && data.length && [delegate respondsToSelector:@selector(URLSession:dataTask:didReceiveData:)])
 			[self _cfnOnQueue:^{ [delegate URLSession:session dataTask:(NSURLSessionDataTask *)self didReceiveData:data]; }];
+		if (!code && offer) {
+			__block NSCachedURLResponse *kept = nil;
+			dispatch_semaphore_t done = dispatch_semaphore_create(0);
+			[session->_queue addOperationWithBlock:^{
+				[delegate URLSession:session dataTask:(NSURLSessionDataTask *)self willCacheResponse:offer completionHandler:^(NSCachedURLResponse *c) {
+					kept = c;
+					dispatch_semaphore_signal(done);
+				}];
+			}];
+			dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+			if (kept && storable(response))
+				[config->_cache storeCachedResponse:kept forRequest:q];
+		}
 		if (!code && _kind == KIND_DOWNLOAD && [delegate respondsToSelector:@selector(URLSession:downloadTask:didFinishDownloadingToURL:)])
 			[self _cfnOnQueue:^{ [delegate URLSession:session downloadTask:(NSURLSessionDownloadTask *)self didFinishDownloadingToURL:file]; }];
 	}

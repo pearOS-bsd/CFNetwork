@@ -13,7 +13,7 @@ the proxy functions Apple's release lacks are in `src/Proxies/ProxyAPI.inc` (BSD
 CI builds on FreeBSD and compares on macOS 26.  468 of the 953 names macOS 26.7.2 exports are defined, so the framework does **not** replace the one of the
 dyld cache yet (other images import 521 names) and the image default is not switched.
 
-## URL loading (first part)
+## URL loading
 `framework/src/URL` (Objective-C, BSD-2-Clause): NSURLRequest, NSURLResponse, NSHTTPCookie and its storage, NSURLCache, NSURLSession over HTTP/1.1 and HTTP/2.  Cookies
 and cache are kept in Apple's files (`binarycookies`, `Cache.db`).
 
@@ -32,6 +32,9 @@ HTTP/2 (urltest section `h2`, needs the Python package `h2` for the test server)
 (`/usr/lib/libapple_nghttp2.dylib`, from the `thirdparty` repository, as on macOS), one connection for all requests of a session to a server, retried when the
 server did not take the request.  macOS also offers Brotli (`br`); we do not decode it.
 
+NSURLConnection (urltest section `connection`) is on top of NSURLSession: delegate on the run loop or an operation queue, synchronous and asynchronous loads,
+both forms of the authentication questions, the errors of macOS (-1012 for a password nobody has).  Not there: file, data and ftp URLs, NSURLDownload.
+
 Run on pearOS (image dv26, with trustd and securityd running): with our streams the output equals macOS 26.7.2 in the sections session, tls, proxy, auth, cert
 and h2; the only differences are error texts that Foundation formats.  The image's own (Apple's) CFNetwork answers differently there in tls, proxy and h2.
 
@@ -39,7 +42,7 @@ Not there: connection reuse for HTTP/1.1, HTTP/3, Brotli, NTLM and Negotiate cha
 streamed bodies, WebSocket, TLS 1.3 (SecureTransport ends at 1.2).
 
 ## Not done
-NSURLConnection, NSURLProtocol, the private `_CF*` interface, CFHTTPStream, the FTP streams, the HTTP server,
+NSURLProtocol, the private `_CF*` interface, CFHTTPStream, the FTP streams, the HTTP server,
 NTLM and Negotiate authentication, FTP PAC files, CFNetDiagnostics.  Header lines of a serialized CFHTTPMessage come in another order than on macOS.
 On FreeBSD a connection refused by the same machine is reported by the open call itself, not by a later error event.
 
