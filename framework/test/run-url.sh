@@ -24,7 +24,7 @@ if [ -n "${CFN_OBJECTS:-}" ]; then
 	# the proxy auto-configuration functions are looked for beside the program
 	mkdir -p "$O/Resources" && cp "$H/../../src/Resources/PACSupport.js" "$O/Resources/"
 fi
-clang $F "$H/urltest.m" $OBJS $own -o "$O/urltest" -framework Foundation -framework CFNetwork -framework Security -lz -lsqlite3 || exit 1
+clang $F "$H/urltest.m" $OBJS $own -o "$O/urltest" -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -lz -lsqlite3 || exit 1
 SERVER=
 trap 'kill $SERVER $SERVER13 2>/dev/null' EXIT
 # a server of its own for each run (it counts the requests); sets PORT once it listens
