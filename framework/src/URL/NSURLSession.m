@@ -1129,6 +1129,9 @@ send:
 			if (status >= 200) {	/* 100 Continue and the like are not the answer */
 				NSString *connection = CFNHeaderValue(headers, @"Connection").lowercaseString;
 				keep = old ? [connection containsString:@"keep-alive"] : ![connection containsString:@"close"];
+				/* a 204 that names a length may still send that many bytes: they would be read as the next answer */
+				if (status == 204 && CFNHeaderValue(headers, @"Content-Length").longLongValue > 0)
+					keep = NO;
 				break;
 			}
 		}
