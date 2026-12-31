@@ -24,11 +24,15 @@ and cache are kept in Apple's files (`binarycookies`, `Cache.db`).
 NSURLSession also has the server certificate challenge (NSURLProtectionSpace, NSURLCredential, NSURLAuthenticationChallenge) and goes through HTTP, HTTPS
 (CONNECT), SOCKS and PAC proxies.
 
-Run on pearOS: with our streams the output equals macOS 26.7.2 (URL sections, tls, proxy; only error texts that Foundation formats differ).  The image's
-own CFNetwork fails HTTPS through a proxy there; ours works.
+Passwords and client certificates, as recorded from macOS 26.7.2 (urltest sections `auth` and `cert`): Basic and Digest (401), Basic for CONNECT (407),
+passwords in the URL, proposed and default credentials, NSURLCredentialStorage (in memory), sending a password again below the same folder without being asked,
+and the client certificate challenge.  A plain HTTP request through a proxy that answers 407 is handed to the program, as on macOS.
 
-Not there: HTTP/2, connection reuse, HTTP and proxy authentication challenges, credential storage, client certificates, background sessions, streamed bodies,
-WebSocket, TLS 1.3 (SecureTransport ends at 1.2).
+Run on pearOS: with our streams the output equals macOS 26.7.2 (URL sections, tls, proxy; only error texts that Foundation formats differ).  The image's
+own CFNetwork fails HTTPS through a proxy there; ours works.  `auth` and `cert` have not been run on pearOS yet.
+
+Not there: HTTP/2, connection reuse, NTLM and Negotiate challenges, credentials kept in the keychain, proxy passwords for SOCKS, background sessions,
+streamed bodies, WebSocket, TLS 1.3 (SecureTransport ends at 1.2).
 
 ## Not done
 NSURLConnection, NSURLProtocol, the private `_CF*` interface, CFHTTPStream, the FTP streams, the HTTP server,
