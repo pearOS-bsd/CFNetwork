@@ -66,7 +66,7 @@ for s in ${*:-request response cookie storage stored session delegate cache cach
 	done
 	n=$(diff $s.system $s.ours | grep -c "^[<>]")
 	echo "$s: $(wc -l < $s.system | tr -d ' ') lines, $n differ"
-	[ "$n" = 0 ] || bad=1
+	[ "$n" = 0 ] || { bad=1; diff $s.system $s.ours | head -30; }
 done
 # the passwords one side kept, read by the other
 if [ -f keyread.system ]; then
