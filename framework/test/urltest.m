@@ -353,15 +353,15 @@ static void cached(void)
 }
 
 /* ---- TLS and proxies */
-static int certPorts[2];
+static int certPorts[2], h2Port;
 static int tlsPort, proxyPort, socksPort;
 
 static NSString *portless(NSString *s)
 {
 	s = [s stringByReplacingOccurrencesOfString:base withString:@"BASE"];
-	int ports[] = { tlsPort, proxyPort, socksPort, [[base componentsSeparatedByString:@":"].lastObject intValue], certPorts[0], certPorts[1] };
-	NSString *names[] = { @"TLSPORT", @"PROXYPORT", @"SOCKSPORT", @"PORT", @"CERTPORT", @"MUSTPORT" };
-	for (int i = 0; i < 6; i++)
+	int ports[] = { tlsPort, proxyPort, socksPort, [[base componentsSeparatedByString:@":"].lastObject intValue], certPorts[0], certPorts[1], h2Port };
+	NSString *names[] = { @"TLSPORT", @"PROXYPORT", @"SOCKSPORT", @"PORT", @"CERTPORT", @"MUSTPORT", @"H2PORT" };
+	for (int i = 0; i < 7; i++)
 		if (ports[i]) s = [s stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"%d", ports[i]] withString:names[i]];
 	return s;
 }
@@ -777,6 +777,141 @@ static void cert(void)
 		}
 }
 
+/* ---- HTTP/2 */
+/* Asked, trusting the test server */
+@interface Certified2 : Asked
+@end
+@implementation Certified2
+- (void)URLSession:(NSURLSession *)s didReceiveChallenge:(NSURLAuthenticationChallenge *)c completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))h
+{
+	h(NSURLSessionAuthChallengeUseCredential, [C(@"NSURLCredential") credentialForTrust:c.protectionSpace.serverTrust]);
+}
+@end
+@interface Metered : NSObject <NSURLSessionDataDelegate>
+@property (strong) dispatch_semaphore_t done;
+@end
+@implementation Metered
+- (void)URLSession:(NSURLSession *)s didReceiveChallenge:(NSURLAuthenticationChallenge *)c completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))h
+{
+	h(NSURLSessionAuthChallengeUseCredential, [C(@"NSURLCredential") credentialForTrust:c.protectionSpace.serverTrust]);
+}
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveResponse:(NSURLResponse *)r completionHandler:(void (^)(NSURLSessionResponseDisposition))h
+{
+	NSHTTPURLResponse *x = (NSHTTPURLResponse *)r;
+	if (x.statusCode == 401) P(@"401 delivered");
+	NSDictionary *f = x.allHeaderFields;
+	NSMutableArray *a = [NSMutableArray array];
+	for (NSString *k in [f.allKeys sortedArrayUsingSelector:@selector(compare:)])
+		[a addObject:[NSString stringWithFormat:@"%@=%@", k, f[k]]];
+	P(@"response %ld [%@] length %lld", (long)x.statusCode, portless([a componentsJoinedByString:@"; "]), x.expectedContentLength);
+	P(@"url %@ x-upper %@ X-TWICE %@", portless(x.URL.absoluteString), [x valueForHTTPHeaderField:@"X-Upper"], [x valueForHTTPHeaderField:@"X-TWICE"]);
+	h(NSURLSessionResponseAllow);
+}
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveData:(NSData *)d
+{
+	if (d.length <= 2000 && t.countOfBytesReceived <= 2000)	/* a long body comes in as many pieces as the network makes */
+		P(@"data [%@]", portless([[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding]));
+}
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e
+{
+	if (e) errDetail(e);
+	P(@"done received %lld sent %lld", t.countOfBytesReceived, t.countOfBytesSent);
+	dispatch_semaphore_signal(self.done);
+}
+@end
+
+static void two(void)
+{
+	__block int port = 0;
+	dispatch_semaphore_t got = dispatch_semaphore_create(0);
+	[[[C(@"NSURLSession") sharedSession] dataTaskWithURL:U(@"/h2port") completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+		port = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding].intValue;
+		dispatch_semaphore_signal(got);
+	}] resume];
+	dispatch_semaphore_wait(got, DISPATCH_TIME_FOREVER);
+	if (!port) { P(@"no HTTP/2 server"); return; }
+	h2Port = port;
+	Metered *d = [Metered new];
+	d.done = dispatch_semaphore_create(0);
+	NSURLSessionConfiguration *c = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+	c.timeoutIntervalForRequest = 20;
+	NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:c delegate:d delegateQueue:nil];
+	NSString *root = [NSString stringWithFormat:@"https://127.0.0.1:%d", port];
+	void (^go)(NSURLRequest *) = ^(NSURLRequest *q) {
+		P(@"== %@ %@", q.HTTPMethod, portless(q.URL.absoluteString));
+		[[s dataTaskWithRequest:q] resume];
+		dispatch_semaphore_wait(d.done, DISPATCH_TIME_FOREVER);
+	};
+	NSMutableURLRequest *(^make)(NSString *, NSString *, NSData *) = ^(NSString *path, NSString *method, NSData *body) {
+		NSMutableURLRequest *q = [C(@"NSMutableURLRequest") requestWithURL:[NSURL URLWithString:[root stringByAppendingString:path]]];
+		q.HTTPMethod = method;
+		q.HTTPBody = body;
+		[q setValue:@"agent" forHTTPHeaderField:@"User-Agent"];
+		[q setValue:@"en" forHTTPHeaderField:@"Accept-Language"];
+		return q;
+	};
+	for (NSString *path in @[@"/conn", @"/conn", @"/hello", @"/redirect", @"/nothing", @"/big", @"/conn"])
+		go(make(path, @"GET", nil));
+	NSMutableURLRequest *q = make(@"/headers", @"GET", nil);
+	[q setValue:@"Mixed Case" forHTTPHeaderField:@"X-Mine"];
+	[q setValue:@"close" forHTTPHeaderField:@"Connection"];
+	go(q);
+	go(make(@"/cookie", @"GET", nil));
+	q = make(@"/headers", @"POST", [@"a=b" dataUsingEncoding:NSUTF8StringEncoding]);
+	[q setValue:@"Basic eDp5" forHTTPHeaderField:@"Authorization"];
+	go(q);
+	q = make(@"/headers", @"PUT", nil);
+	[q setValue:@"host.example" forHTTPHeaderField:@"Host"];
+	[q setValue:@"chunked" forHTTPHeaderField:@"Transfer-Encoding"];
+	go(q);
+	go(make(@"/echo", @"POST", [@"the body" dataUsingEncoding:NSUTF8StringEncoding]));
+	go(make(@"/count", @"POST", [NSMutableData dataWithLength:300000]));
+	go(make(@"/hello", @"HEAD", nil));
+	/* several at once share the connection */
+	NSMutableArray *seen = [NSMutableArray array];
+	dispatch_group_t group = dispatch_group_create();
+	NSURLSession *plainer = [C(@"NSURLSession") sessionWithConfiguration:c delegate:d delegateQueue:nil];
+	for (int i = 0; i < 6; i++) {
+		dispatch_group_enter(group);
+		[[s dataTaskWithURL:[NSURL URLWithString:[root stringByAppendingString:@"/conn"]] completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
+			NSString *t = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+			@synchronized (seen) { [seen addObject:e ? @"error" : [t componentsSeparatedByString:@" stream"][0]]; }
+			dispatch_group_leave(group);
+		}] resume];
+	}
+	dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+	P(@"at once: %lu answers on %lu connections", (unsigned long)seen.count, (unsigned long)[NSSet setWithArray:seen].count);
+	[plainer invalidateAndCancel];
+	go(make(@"/reset", @"GET", nil));
+	go(make(@"/conn", @"GET", nil));
+	go(make(@"/goaway", @"GET", nil));
+	go(make(@"/conn", @"GET", nil));
+	go(make(@"/close", @"GET", nil));
+	usleep(300000);
+	go(make(@"/conn", @"GET", nil));
+	[s finishTasksAndInvalidate];
+	/* passwords, and a proxy in between */
+	Asked *a = [Certified2 new];
+	s = asking(a, [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration], @[@"alice:secret:1"]);
+	for (int i = 0; i < 2; i++) {
+		P(@"== basic");
+		a.next = 0;
+		[[s dataTaskWithRequest:make(@"/basic", @"POST", [@"body" dataUsingEncoding:NSUTF8StringEncoding])] resume];
+		dispatch_semaphore_wait(a.done, DISPATCH_TIME_FOREVER);
+	}
+	[s finishTasksAndInvalidate];
+	NSDictionary *https = @{@"HTTPSEnable": @1, @"HTTPSProxy": @"127.0.0.1", @"HTTPSPort": @(proxyPort)};
+	NSURLSessionConfiguration *p = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+	p.connectionProxyDictionary = https;
+	s = [C(@"NSURLSession") sessionWithConfiguration:p delegate:d delegateQueue:nil];
+	for (int i = 0; i < 2; i++) {
+		P(@"== through the proxy");
+		[[s dataTaskWithURL:[NSURL URLWithString:@"https://two.proxied.example/conn"]] resume];
+		dispatch_semaphore_wait(d.done, DISPATCH_TIME_FOREVER);
+	}
+	[s finishTasksAndInvalidate];
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -786,7 +921,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

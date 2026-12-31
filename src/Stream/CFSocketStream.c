@@ -79,6 +79,7 @@ CONST_STRING_DECL(_kCFStreamPropertySocketPeerName, "_kCFStreamPropertySocketPee
 
 CONST_STRING_DECL(kCFStreamPropertySSLPeerCertificates, "kCFStreamPropertySSLPeerCertificates")
 extern const CFStringRef kCFStreamPropertySSLPeerTrust;	/* Modified for pearOS: constants.c */
+extern const CFStringRef kCFStreamPropertySSLContext;
 CONST_STRING_DECL(_kCFStreamPropertySSLClientCertificates, "_kCFStreamPropertySSLClientCertificates")
 CONST_STRING_DECL(_kCFStreamPropertySSLClientCertificateState, "_kCFStreamPropertySSLClientCertificateState")
 CONST_STRING_DECL(kCFStreamPropertySSLSettings, "kCFStreamPropertySSLSettings")
@@ -1314,6 +1315,13 @@ _SocketStreamCopyProperty(CFTypeRef stream, CFStringRef propertyName, _CFSocketS
 		}
 		
 		/* Modified for pearOS: SSLGetPeerCertificates answers nothing today; the certificates come from the trust object */
+		/* Modified for pearOS: the SecureTransport context itself (for ALPN) */
+		else if (CFEqual(kCFStreamPropertySSLContext, propertyName)) {
+			CFDataRef wrapper = (CFDataRef)CFDictionaryGetValue(ctxt->_properties, kCFStreamPropertySocketSSLContext);
+			if (wrapper)
+				result = CFRetain(*((SSLContextRef*)CFDataGetBytePtr(wrapper)));
+		}
+		
 		else if (CFEqual(kCFStreamPropertySSLPeerCertificates, propertyName) || CFEqual(kCFStreamPropertySSLPeerTrust, propertyName)) {
 			
 			CFDataRef wrapper = (CFDataRef)CFDictionaryGetValue(ctxt->_properties, kCFStreamPropertySocketSSLContext);

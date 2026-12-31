@@ -64,6 +64,8 @@ jobs:
           mkdir fw && tar -C fw -xf framework.tar
           codesign -f -s - fw/CFNetwork.framework/Versions/A/CFNetwork
           sh framework/test/run.sh fw "$PWD/out"
+      - name: the h2 package, for the HTTP/2 test server
+        run: python3 -m pip install --user --break-system-packages h2
       - name: URL loading, the system's classes and ours
         run: sh framework/test/run-url.sh "$PWD/out/url"
       - uses: actions/upload-artifact@v4

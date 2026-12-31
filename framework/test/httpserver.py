@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The servers of urltest.m: python3 -I httpserver.py [CERT KEY], prints the ports it listens on: HTTP; with a certificate also HTTPS, an HTTP proxy
 (absolute URIs and CONNECT) and a SOCKS 5 proxy.  Both proxies take any host name and serve it themselves, so no name has to resolve."""
-import base64, gzip, hashlib, re, select, socket, socketserver, ssl, sys, os, threading, time, zlib
+import base64, gzip, hashlib, re, select, site, socket, socketserver, ssl, sys, os, threading, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -83,6 +83,8 @@ class H(BaseHTTPRequestHandler):
         elif p == "/whoami":
             who = self.connection.getpeercert() or {}
             self.send(200, ("client %s" % dict(x[0] for x in who.get("subject", ())).get("commonName", "-")).encode(), text)
+        elif p == "/h2port":
+            self.send(200, str(H.h2_port).encode(), text)
         elif p == "/hello":
             self.send(200, b"hello", text)
         elif p == "/echo":
@@ -143,6 +145,7 @@ class H(BaseHTTPRequestHandler):
     connect = socks_seen = "nothing"
     authlog = []
     cert_ports = (0, 0)
+    h2_port = 0
     do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = handle_any
 
 
@@ -202,7 +205,7 @@ class Proxy(H):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-        other = socket.create_connection(("127.0.0.1", H.tls_port))
+        other = socket.create_connection(("127.0.0.1", H.h2_port if self.path.startswith("two.") else H.tls_port))
         self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
         tunnel(self.connection, other)
         other.close()
@@ -255,6 +258,28 @@ if len(sys.argv) > 2:
     socketserver.ThreadingTCPServer.daemon_threads = True
     socks = start(socketserver.ThreadingTCPServer(("127.0.0.1", 0), Socks))
     ports += [H.tls_port, H.proxy_port, socks]
+    # HTTP/2, where the h2 package is (python3 -I leaves the user's own packages out: add them last)
+    sys.path.append(site.getusersitepackages())
+    try:
+        sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+        import h2server
+    except ImportError as why:
+        print("no HTTP/2: %s" % why, file=sys.stderr)
+    else:
+        class Two(Server):
+            def finish_request(self, request, address):
+                request.do_handshake()
+                if request.selected_alpn_protocol() == "h2":
+                    h2server.serve(request)
+                else:
+                    H(request, address, self)
+
+        two = Two(("127.0.0.1", 0), H)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(sys.argv[1], sys.argv[2])
+        context.set_alpn_protocols(["h2", "http/1.1"])
+        two.socket = context.wrap_socket(two.socket, server_side=True, do_handshake_on_connect=False)
+        H.h2_port = start(two)
     # client.pem beside the certificate: two more servers, one that takes a client certificate and one that wants it
     client = os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])), "client.pem")
     if os.path.exists(client):

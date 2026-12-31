@@ -38,7 +38,7 @@ OBJCINC=""
 [ "$(uname)" = Darwin ] || . "$F_/objc-headers.sh"
 for f in "$F_"/src/URL/*.m; do
 	o="$O/o/$(basename "$f" .m).o"; OBJS="$OBJS $o"
-	$CC $OBJCINC $INC -I"$F_/src/URL" -fobjc-arc -fobjc-runtime=macosx-14.0 -fblocks -O1 -g -fPIC -Wno-everything -c "$f" -o "$o" 2>"$o.log" || { fail=1; echo "FAILED $f"; grep error: "$o.log" | head -20; }
+	$CC $OBJCINC $INC -I"$F_/src/URL" -I"$F_/../upstream/nghttp2/include" -fobjc-arc -fobjc-runtime=macosx-14.0 -fblocks -O1 -g -fPIC -Wno-everything -c "$f" -o "$o" 2>"$o.log" || { fail=1; echo "FAILED $f"; grep error: "$o.log" | head -20; }
 done
 [ $fail = 0 ]
 

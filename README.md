@@ -14,7 +14,7 @@ CI builds on FreeBSD and compares on macOS 26.  468 of the 953 names macOS 26.7.
 dyld cache yet (other images import 521 names) and the image default is not switched.
 
 ## URL loading (first part)
-`framework/src/URL` (Objective-C, BSD-2-Clause): NSURLRequest, NSURLResponse, NSHTTPCookie and its storage, NSURLCache, NSURLSession over HTTP/1.1.  Cookies
+`framework/src/URL` (Objective-C, BSD-2-Clause): NSURLRequest, NSURLResponse, NSHTTPCookie and its storage, NSURLCache, NSURLSession over HTTP/1.1 and HTTP/2.  Cookies
 and cache are kept in Apple's files (`binarycookies`, `Cache.db`).
 
     sh framework/test/run-url.sh [OUTDIR] # on a Mac: the system's classes and ours against local servers, and each reading the other's files
@@ -28,10 +28,14 @@ Passwords and client certificates, as recorded from macOS 26.7.2 (urltest sectio
 passwords in the URL, proposed and default credentials, NSURLCredentialStorage (in memory), sending a password again below the same folder without being asked,
 and the client certificate challenge.  A plain HTTP request through a proxy that answers 407 is handed to the program, as on macOS.
 
-Run on pearOS: with our streams the output equals macOS 26.7.2 (URL sections, tls, proxy; only error texts that Foundation formats differ).  The image's
-own CFNetwork fails HTTPS through a proxy there; ours works.  `auth` and `cert` have not been run on pearOS yet.
+HTTP/2 (urltest section `h2`, needs the Python package `h2` for the test server): offered by ALPN on https, framing by nghttp2
+(`/usr/lib/libapple_nghttp2.dylib`, from the `thirdparty` repository, as on macOS), one connection for all requests of a session to a server, retried when the
+server did not take the request.  macOS also offers Brotli (`br`); we do not decode it.
 
-Not there: HTTP/2, connection reuse, NTLM and Negotiate challenges, credentials kept in the keychain, proxy passwords for SOCKS, background sessions,
+Run on pearOS: with our streams the output equals macOS 26.7.2 (URL sections, tls, proxy; only error texts that Foundation formats differ).  The image's
+own CFNetwork fails HTTPS through a proxy there; ours works.  `auth`, `cert` and `h2` have not been run on pearOS yet.
+
+Not there: connection reuse for HTTP/1.1, HTTP/3, Brotli, NTLM and Negotiate challenges, credentials kept in the keychain, proxy passwords for SOCKS, background sessions,
 streamed bodies, WebSocket, TLS 1.3 (SecureTransport ends at 1.2).
 
 ## Not done

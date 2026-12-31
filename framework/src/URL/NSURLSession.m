@@ -7,6 +7,7 @@
 #import <CFNetwork/CFNetwork.h>
 #import <Security/Security.h>
 #import <Security/SecureTransport.h>
+#import "CFNH2.h"
 #include <zlib.h>
 #include <unistd.h>
 
@@ -145,6 +146,7 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	NSString *_description;
 	NSMutableArray *_known;	/* CFNKnown */
 	NSMutableDictionary *_clients;	/* "host:port" -> the certificates sent to it, or NSNull: none, as answered */
+	NSMutableDictionary *_two;	/* "host:port" and the proxy -> CFNH2, the HTTP/2 connections */
 }
 @end
 
@@ -173,6 +175,7 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	NSInteger _proxyPort;
 	NSString *_declined;	/* the server of this connection asked for a certificate and got none */
 	int _clientAsked;	/* without a certificate, on connections that failed */
+	int _twoTries;		/* HTTP/2 connections that refused the request */
 }
 @end
 
@@ -672,6 +675,98 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 	return r == Z_STREAM_END ? out : nil;
 }
 
+/* the answer of either protocol: undoes the coding and makes the response */
+- (NSInteger)_cfnAnswer:(NSURL *)url status:(NSInteger)status headers:(NSDictionary *)headers body:(NSData *)raw
+	response:(NSHTTPURLResponse **)response data:(NSData **)result wire:(NSUInteger *)wire
+{
+	*wire = raw.length;
+	NSData *decoded = raw;
+	NSString *coding = CFNHeaderValue(headers, @"Content-Encoding").lowercaseString;
+	if (raw.length && ([coding isEqual:@"gzip"] || [coding isEqual:@"x-gzip"] || [coding isEqual:@"deflate"])) {
+		decoded = inflateBody(raw, NO);
+		if (!decoded && [coding isEqual:@"deflate"])
+			decoded = inflateBody(raw, YES);
+		if (!decoded) {
+			return NSURLErrorCannotDecodeContentData;
+		}
+	}
+	*result = decoded;
+	*response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers];
+	if (decoded != raw)	/* the length a program sees is that of the data it gets */
+		[*response _cfnSetExpectedContentLength:decoded.length];
+	return 0;
+}
+
+/* the request of -_cfnHead: as HTTP/2 headers */
+static NSArray *twoHeaders(NSData *head, NSURL *url)
+{
+	NSArray *lines = [[[NSString alloc] initWithData:head encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\r\n"];
+	NSArray *first = [lines.firstObject componentsSeparatedByString:@" "];
+	NSString *authority = url.host;
+	NSMutableArray *rest = [NSMutableArray array];
+	for (NSUInteger i = 1; i < lines.count; i++) {
+		NSRange colon = [lines[i] rangeOfString:@": "];
+		if (colon.location == NSNotFound)
+			continue;
+		NSString *name = [[lines[i] substringToIndex:colon.location] lowercaseString], *value = [lines[i] substringFromIndex:NSMaxRange(colon)];
+		if ([name isEqual:@"host"])
+			authority = value;
+		else if (![@[@"connection", @"keep-alive", @"proxy-connection", @"transfer-encoding", @"upgrade"] containsObject:name])
+			[rest addObject:@[name, value]];
+	}
+	NSMutableArray *all = [NSMutableArray arrayWithObjects:@[@":method", first[0]], @[@":scheme", @"https"], @[@":path", first[1]], @[@":authority", authority], nil];
+	[all addObjectsFromArray:rest];
+	[all addObject:@[@"priority", @"u=3, i"]];
+	return all;
+}
+
+/* one request on an HTTP/2 connection; CFN_AGAIN to send it on a new one */
+- (NSInteger)_cfnTwo:(CFNH2 *)connection reused:(BOOL)reused request:(NSURLRequest *)q body:(NSData *)body
+	response:(NSHTTPURLResponse **)response data:(NSData **)result wire:(NSUInteger *)wire
+{
+	CFNH2Stream *stream = [connection open:twoHeaders([self _cfnHead:q body:body proxy:NO], q.URL) body:body];
+	if (!stream)
+		return ++_twoTries < 9 ? CFN_AGAIN : NSURLErrorNetworkConnectionLost;
+	Connection c = { .timeout = q.timeoutInterval, .last = CFAbsoluteTimeGetCurrent() };
+	NSUInteger sent = 0, got = 0;
+	BOOL alive = YES;
+	while (!stream->done && alive) {
+		alive = [connection work];
+		if (stream->sent != sent || stream->body.length != got || (stream->answered && !got))
+			c.last = CFAbsoluteTimeGetCurrent();
+		_sent = sent = stream->sent;
+		_received = got = stream->body.length;
+		NSInteger e = stream->done || !alive ? 0 : [self _cfnWait:&c];
+		if (e) {
+			[connection cancel:stream];
+			return e;
+		}
+	}
+	if (!stream->answered || !stream->done || stream->code) {
+		BOOL refused = [connection refused:stream];
+		/* not taken up, or the connection had gone while it was not used: once more on another one */
+		if ((refused && ++_twoTries < 9) || (!refused && reused && !stream->done && !stream->status && ++_twoTries < 2))
+			return CFN_AGAIN;
+		_streamDomain = refused ? 4 : kCFStreamErrorDomainPOSIX;
+		_streamError = refused ? -4 : ENOTCONN;
+		return NSURLErrorNetworkConnectionLost;
+	}
+	/* the names as CFHTTPMessage spells them, values of one name joined */
+	NSMutableDictionary *joined = [NSMutableDictionary dictionary];
+	for (NSArray *h in stream->headers) {
+		if ([h[0] isEqual:@"www-authenticate"])
+			[_offered addObject:h[1]];
+		NSString *old = joined[h[0]];
+		joined[h[0]] = old ? [NSString stringWithFormat:@"%@, %@", old, h[1]] : h[1];
+	}
+	CFHTTPMessageRef message = CFHTTPMessageCreateResponse(NULL, 200, NULL, kCFHTTPVersion1_1);
+	for (NSString *name in joined)
+		CFHTTPMessageSetHeaderFieldValue(message, (__bridge CFStringRef)name, (__bridge CFStringRef)joined[name]);
+	NSDictionary *headers = CFBridgingRelease(CFHTTPMessageCopyAllHeaderFields(message));
+	CFRelease(message);
+	return [self _cfnAnswer:q.URL status:stream->status headers:headers body:stream->body response:response data:result wire:wire];
+}
+
 /*
  * Sends q and reads the answer.  Returns 0 and fills response and body (decoded), or the NSURLError.  wire: the bytes of the body as they came.
  */
@@ -697,6 +792,14 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 	_proxyOffered = [NSMutableArray array];
 	_proxyHost = proxyHost;
 	_proxyPort = proxyPort.integerValue;
+	/* a connection that speaks HTTP/2 serves all the requests to its server */
+	NSString *pool = !tls || !CFNH2Available() ? nil : [NSString stringWithFormat:@"%@:%u %@:%@", host.lowercaseString, (unsigned)port, proxyHost, proxyPort];
+	if (pool) {
+		CFNH2 *open;
+		@synchronized (_session) { open = _session->_two[pool]; }
+		if (open.usable)
+			return [self _cfnTwo:open reused:YES request:q body:body response:response data:result wire:wire];
+	}
 	Connection c = { .timeout = q.timeoutInterval, .last = CFAbsoluteTimeGetCurrent() };
 	/* a request without a time-out of its own takes the session's */
 	if (c.timeout == 60)
@@ -731,6 +834,11 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 				ssl[(__bridge id)kCFStreamSSLCertificates] = certificates;
 		}
 		CFReadStreamSetProperty(c.in, kCFStreamPropertySSLSettings, (__bridge CFTypeRef)ssl);
+		SSLContextRef context = CFNH2Available() ? (SSLContextRef)CFReadStreamCopyProperty(c.in, kCFStreamPropertySSLContext) : NULL;
+		if (context) {
+			SSLSetALPNProtocols(context, (__bridge CFArrayRef)@[@"h2", @"http/1.1"]);
+			CFRelease(context);
+		}
 	}
 	NSInteger error = 0;
 	if (!CFReadStreamOpen(c.in) || !CFWriteStreamOpen(c.out)) {
@@ -760,6 +868,29 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 		if (error || (error = [self _cfnClient:c.in host:host port:port]))
 			goto out;
 		c.last = CFAbsoluteTimeGetCurrent();
+		BOOL two = NO;
+		SSLContextRef context = CFNH2Available() ? (SSLContextRef)CFReadStreamCopyProperty(c.in, kCFStreamPropertySSLContext) : NULL;
+		if (context) {
+			CFArrayRef chosen = NULL;
+			if (!SSLCopyALPNProtocols(context, &chosen) && chosen) {
+				two = [(__bridge NSArray *)chosen containsObject:@"h2"];
+				CFRelease(chosen);
+			}
+			CFRelease(context);
+		}
+		if (two) {
+			CFNH2 *open = [[CFNH2 alloc] initWithRead:c.in write:c.out];
+			if (!open) {
+				error = NSURLErrorSecureConnectionFailed;
+				goto out;
+			}
+			c.in = NULL;	/* the connection has the streams now */
+			c.out = NULL;
+			c.connected = YES;
+			@synchronized (_session) { _session->_two[pool] = open; }
+			error = [self _cfnTwo:open reused:NO request:q body:body response:response data:result wire:wire];
+			goto out;
+		}
 	}
 	{
 		NSData *head = [self _cfnHead:q body:body proxy:absolute];
@@ -841,22 +972,7 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 			[raw appendData:length ? [in subdataWithRange:NSMakeRange(0, (NSUInteger)want)] : in];
 		}
 
-		*wire = raw.length;
-		NSData *decoded = raw;
-		NSString *coding = CFNHeaderValue(headers, @"Content-Encoding").lowercaseString;
-		if (raw.length && ([coding isEqual:@"gzip"] || [coding isEqual:@"x-gzip"] || [coding isEqual:@"deflate"])) {
-			decoded = inflateBody(raw, NO);
-			if (!decoded && [coding isEqual:@"deflate"])
-				decoded = inflateBody(raw, YES);
-			if (!decoded) {
-				error = NSURLErrorCannotDecodeContentData;
-				goto out;
-			}
-		}
-		*result = decoded;
-		*response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers];
-		if (decoded != raw)	/* the length a program sees is that of the data it gets */
-			[*response _cfnSetExpectedContentLength:decoded.length];
+		error = [self _cfnAnswer:url status:status headers:headers body:raw response:response data:result wire:wire];
 	}
 out:
 	/* a tunnel the proxy wants a password for */
@@ -891,10 +1007,12 @@ out:
 		NSURLSession *session = _session;
 		@synchronized (session) { session->_clients[_declined] = [NSNull null]; }
 	}
-	CFReadStreamClose(c.in);
-	CFWriteStreamClose(c.out);
-	CFRelease(c.in);
-	CFRelease(c.out);
+	if (c.in) {
+		CFReadStreamClose(c.in);
+		CFWriteStreamClose(c.out);
+		CFRelease(c.in);
+		CFRelease(c.out);
+	}
 	return error;
 }
 
@@ -1379,6 +1497,7 @@ static NSURLSession *sharedSession;
 		_tasks = [NSMutableArray array];
 		_known = [NSMutableArray array];
 		_clients = [NSMutableDictionary dictionary];
+		_two = [NSMutableDictionary dictionary];
 	}
 	return self;
 }
@@ -1452,6 +1571,7 @@ static NSURLSession *sharedSession;
 	if (!delegate)
 		return;
 	[_queue addOperationWithBlock:^{
+		@synchronized (self) { [self->_two removeAllObjects]; }
 		if ([delegate respondsToSelector:@selector(URLSession:didBecomeInvalidWithError:)])
 			[delegate URLSession:self didBecomeInvalidWithError:nil];
 		self->_delegate = nil;

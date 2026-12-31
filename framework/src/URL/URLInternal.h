@@ -34,6 +34,7 @@ NSString *CFNCanonicalHeader(NSString *name);
 extern const CFStringRef kCFStreamPropertyCONNECTProxy, kCFStreamPropertyCONNECTProxyHost, kCFStreamPropertyCONNECTProxyPort, kCFStreamPropertyCONNECTAdditionalHeaders,
 	kCFStreamPropertyCONNECTResponse;
 extern const CFStringRef kCFStreamPropertySSLPeerTrust;
+extern const CFStringRef kCFStreamPropertySSLContext;
 /* kCFErrorHTTPProxyConnectionFailure and kCFErrorHTTPSProxyConnectionFailure of CFNetworkErrors.h */
 enum { CFN_HTTP_PROXY_FAILURE = 306, CFN_HTTPS_PROXY_FAILURE = 310 };
 /* -_cfnExchange: connect again, with the certificate the server asked for */
