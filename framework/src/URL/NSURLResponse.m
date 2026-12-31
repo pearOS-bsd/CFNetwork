@@ -1,5 +1,6 @@
 /* NSURLResponse and NSHTTPURLResponse.  Ours, BSD-2-Clause. */
 #import "URLInternal.h"
+#import <objc/runtime.h>
 
 @interface NSURLResponse () {
 @public
@@ -53,6 +54,20 @@ static NSString *parameter(NSString *header, NSString *name)
 - (NSString *)textEncodingName { return _encoding; }
 
 /* the name of the Content-Disposition, else (when the type is known) the last part of the path or the host, with the extension of the type */
+/* a program that asks a response that is not HTTP's for its status gets 200 from macOS, though the response does not say it responds to the question */
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)s
+{
+	if (sel_isEqual(s, @selector(statusCode)))
+		return [NSMethodSignature signatureWithObjCTypes:"q@:"];
+	return [super methodSignatureForSelector:s];
+}
+- (void)forwardInvocation:(NSInvocation *)i
+{
+	if (!sel_isEqual(i.selector, @selector(statusCode)))
+		return [super forwardInvocation:i];
+	NSInteger status = 200;
+	[i setReturnValue:&status];
+}
 - (NSString *)suggestedFilename
 {
 	NSString *name = nil;
@@ -66,7 +81,7 @@ static NSString *parameter(NSString *header, NSString *name)
 			name = _url.host;
 	}
 	if (!name.length)
-		return @"Unknown";
+		name = @"Unknown";
 	name = [[name stringByReplacingOccurrencesOfString:@"/" withString:@"_"] stringByReplacingOccurrencesOfString:@":" withString:@"_"];
 	while ([name hasPrefix:@"."])
 		name = [name substringFromIndex:1];
@@ -74,9 +89,12 @@ static NSString *parameter(NSString *header, NSString *name)
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
 		extensions = @{@"text/html": @[@"html", @"htm"], @"text/plain": @[@"txt", @"text"], @"image/png": @[@"png"], @"image/jpeg": @[@"jpeg", @"jpg"], @"image/gif": @[@"gif"],
-			@"application/json": @[@"json"], @"application/pdf": @[@"pdf"], @"application/zip": @[@"zip"], @"text/css": @[@"css"], @"text/xml": @[@"xml"], @"application/xml": @[@"xml"]};
+			@"application/json": @[@"json"], @"application/pdf": @[@"pdf"], @"application/zip": @[@"zip"], @"application/x-gzip": @[@"gz"], @"text/css": @[@"css"],
+			@"text/xml": @[@"xml"], @"application/xml": @[@"xml"]};
 	});
-	NSArray *ext = _mime ? extensions[_mime] : nil;
+	/* a file keeps its name, but an archive is named as one */
+	BOOL kept = _url.isFileURL && ![_mime isEqual:@"application/zip"] && ![_mime isEqual:@"application/x-gzip"];
+	NSArray *ext = _mime && !kept ? extensions[_mime] : nil;
 	if (ext && ![ext containsObject:name.pathExtension.lowercaseString])
 		name = [name stringByAppendingPathExtension:ext[0]];
 	return name;

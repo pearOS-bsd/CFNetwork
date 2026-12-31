@@ -23,6 +23,8 @@ extern NSString *const NSURLErrorDomain, *const NSURLErrorFailingURLErrorKey, *c
 #define NSURLErrorCannotDecodeContentData (-1016L)
 #define NSURLErrorCannotParseResponse (-1017L)
 #define NSURLErrorFileDoesNotExist (-1100L)
+#define NSURLErrorFileIsDirectory (-1101L)
+#define NSURLErrorNoPermissionsToReadFile (-1102L)
 #define NSURLErrorSecureConnectionFailed (-1200L)
 #define NSURLErrorServerCertificateUntrusted (-1202L)
 extern NSString *const NSLocalizedRecoverySuggestionErrorKey, *const NSURLErrorFailingURLPeerTrustErrorKey;
@@ -65,6 +67,7 @@ extern NSString *const NSLocalizedRecoverySuggestionErrorKey, *const NSURLErrorF
 @interface NSData (CFNAdditions)
 - (NSRange)rangeOfData:(NSData *)data options:(NSUInteger)mask range:(NSRange)range;
 - (NSString *)base64EncodedStringWithOptions:(NSUInteger)options;
+- (instancetype)initWithBase64EncodedData:(NSData *)data options:(NSUInteger)options;
 @end
 @interface NSPropertyListSerialization (CFNAdditions)
 + (NSData *)dataWithPropertyList:(id)plist format:(NSPropertyListFormat)format options:(NSUInteger)options error:(NSError **)error;

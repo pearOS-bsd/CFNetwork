@@ -48,6 +48,7 @@ static NSURLSessionConfiguration *blank(Class c)
 	s->_resourceTimeout = 7 * 24 * 3600;
 	s->_cellular = s->_expensive = s->_constrained = s->_setCookies = s->_launchEvents = YES;
 	s->_perHost = 6;
+	s->_protocols = CFNDefaultProtocols();
 	s->_cookiePolicy = NSHTTPCookieAcceptPolicyOnlyFromMainDocumentDomain;
 	return s;
 }
@@ -143,6 +144,7 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	NSMutableArray *_tasks;
 	NSUInteger _next;
 	BOOL _invalid, _shared;
+	BOOL _registered;	/* the classes NSURLProtocol has registered are asked first: the shared session and NSURLConnection's */
 	NSString *_description;
 	NSMutableArray *_known;	/* CFNKnown */
 	NSMutableDictionary *_clients;	/* "host:port" -> the certificates sent to it, or NSNull: none, as answered */
@@ -1272,6 +1274,83 @@ static BOOL storable(NSHTTPURLResponse *r)
 	return CFNHeaderValue(h, @"Cache-Control") || CFNHeaderValue(h, @"Expires") || CFNHeaderValue(h, @"Last-Modified") || CFNHeaderValue(h, @"ETag");
 }
 
+/* ---- protocol classes ---- */
+
+/* the class that loads the request; _NSURLHTTPProtocol: the exchange below.  HTTP needs not be in the list. */
+- (Class)_cfnProtocolFor:(NSURLRequest *)q
+{
+	NSArray *classes = _session->_configuration->_protocols ?: @[];
+	if (_session->_registered)
+		classes = [[NSURLProtocol _cfnRegistered] arrayByAddingObjectsFromArray:classes];
+	for (Class c in classes)
+		if ([c canInitWithTask:self])
+			return c;
+	/* what the system loads itself needs not be in the list */
+	for (Class c in CFNDefaultProtocols())
+		if ([c canInitWithRequest:q])
+			return c;
+	return nil;
+}
+
+/* a challenge a protocol class makes: the delegate answers, the class's sender hears it */
+- (void)_cfnProtocolChallenge:(NSURLAuthenticationChallenge *)challenge
+{
+	NSURLSession *session = _session;
+	id delegate = session->_delegate;
+	id<NSURLAuthenticationChallengeSender> sender = challenge.sender;
+	BOOL byTask = [delegate respondsToSelector:@selector(URLSession:task:didReceiveChallenge:completionHandler:)];
+	if (!byTask && ![delegate respondsToSelector:@selector(URLSession:didReceiveChallenge:completionHandler:)]) {
+		[sender performDefaultHandlingForAuthenticationChallenge:challenge];
+		return;
+	}
+	void (^answer)(NSURLSessionAuthChallengeDisposition, NSURLCredential *) = ^(NSURLSessionAuthChallengeDisposition d, NSURLCredential *c) {
+		if (d == NSURLSessionAuthChallengeUseCredential && c)
+			[sender useCredential:c forAuthenticationChallenge:challenge];
+		else if (d == NSURLSessionAuthChallengeUseCredential)
+			[sender continueWithoutCredentialForAuthenticationChallenge:challenge];
+		else if (d == NSURLSessionAuthChallengeCancelAuthenticationChallenge)
+			[sender cancelAuthenticationChallenge:challenge];
+		else if (d == NSURLSessionAuthChallengeRejectProtectionSpace)
+			[sender rejectProtectionSpaceAndContinueWithChallenge:challenge];
+		else
+			[sender performDefaultHandlingForAuthenticationChallenge:challenge];
+	};
+	[session->_queue addOperationWithBlock:^{
+		if (byTask)
+			[delegate URLSession:session task:self didReceiveChallenge:challenge completionHandler:answer];
+		else
+			[delegate URLSession:session didReceiveChallenge:challenge completionHandler:answer];
+	}];
+}
+
+/* one load by a class of its own, waited for; the request timeout is the longest the class may be silent */
+- (CFNProtocolLoad *)_cfnLoad:(Class)cls request:(NSURLRequest *)q code:(NSInteger *)code
+{
+	CFNProtocolLoad *load = [CFNProtocolLoad new];
+	NSURLSessionTask *task = self;
+	load->_ask = ^(NSURLAuthenticationChallenge *c) { [task _cfnProtocolChallenge:c]; };
+	NSMutableURLRequest *r = [q mutableCopy];
+	NSDictionary *added = _session->_configuration->_headers;
+	for (NSString *name in added)
+		if (![r valueForHTTPHeaderField:name])
+			[r setValue:added[name] forHTTPHeaderField:name];
+	[load start:cls task:self request:r];
+	NSTimeInterval limit = q.timeoutInterval, quiet = 0;
+	NSUInteger had = 0;
+	while (dispatch_semaphore_wait(load->_done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 20))) {
+		quiet = load->_data.length == had ? quiet + 0.05 : 0;
+		had = load->_data.length;
+		if (_cancelled || quiet > limit) {
+			*code = _cancelled ? NSURLErrorCancelled : NSURLErrorTimedOut;
+			load->_over = YES;
+			break;
+		}
+	}
+	load->_ask = nil;
+	[load stop];
+	return load;
+}
+
 /* ---- the life of a task ---- */
 
 - (void)_cfnRun
@@ -1286,18 +1365,27 @@ static BOOL storable(NSHTTPURLResponse *r)
 	NSInteger code = 0;
 	NSUInteger wire = 0;
 	BOOL fromCache = NO;
-	NSString *scheme = q.URL.scheme.lowercaseString;
+	Class protocol = Nil;	/* Nil: HTTP, done here */
+	NSError *failed = nil;	/* the error a protocol class gave */
+	BOOL offerIt = NO;
 
 	if (_cancelled)
 		code = NSURLErrorCancelled;
-	else if (![scheme isEqual:@"http"] && ![scheme isEqual:@"https"])
+	else if (!(protocol = [self _cfnProtocolFor:q]))
 		code = NSURLErrorUnsupportedURL;
-	else if (!q.URL.host.length)
-		code = NSURLErrorCannotFindHost;
+	else if (protocol == [_NSURLHTTPProtocol class]) {
+		protocol = Nil;
+		if (!q.URL.host.length)
+			code = NSURLErrorCannotFindHost;
+	} else {
+		if (![NSURLProtocol propertyForKey:CFN_CANONICAL inRequest:q])
+			q = [[protocol canonicalRequestForRequest:q] mutableCopy];
+		body = _upload ?: q.HTTPBody;
+	}
 
 	NSURLRequestCachePolicy policy = q.cachePolicy ?: config->_cachePolicy;
 	BOOL get = [q.HTTPMethod isEqual:@"GET"];
-	if (!code && get && policy != NSURLRequestReloadIgnoringLocalCacheData && policy != NSURLRequestReloadIgnoringLocalAndRemoteCacheData) {
+	if (!code && !protocol && get && policy != NSURLRequestReloadIgnoringLocalCacheData && policy != NSURLRequestReloadIgnoringLocalAndRemoteCacheData) {
 		NSCachedURLResponse *hit = [config->_cache cachedResponseForRequest:q];
 		if (hit && (policy == NSURLRequestReturnCacheDataElseLoad || policy == NSURLRequestReturnCacheDataDontLoad || fresh(hit))) {
 			response = (NSHTTPURLResponse *)hit.response;
@@ -1314,6 +1402,23 @@ static BOOL storable(NSHTTPURLResponse *r)
 	BOOL fresh_ = YES;	/* q has not been sent yet */
 	for (int hops = 0; !code && !fromCache; ) {
 		response = nil;
+		NSURLRequest *moved = nil;	/* where a protocol class sends the load */
+		NSInteger s = 0;
+		if (protocol) {
+			CFNProtocolLoad *load = [self _cfnLoad:protocol request:q code:&code];
+			if (!code && load->_error)
+				failed = load->_error, code = load->_error.code ?: NSURLErrorUnknown;
+			if (code)
+				break;
+			response = (NSHTTPURLResponse *)load->_response;
+			data = [load->_data copy];
+			wire = data.length;
+			offerIt = load->_policy != NSURLCacheStorageNotAllowed;
+			moved = load->_redirect;
+			if (!moved)
+				break;
+			s = [response respondsToSelector:@selector(statusCode)] ? response.statusCode : 302;
+		} else {
 		if (fresh_ && !givenAuthorization)
 			_authorization = [self _cfnKnownFor:q];
 		fresh_ = NO;
@@ -1343,7 +1448,7 @@ static BOOL storable(NSHTTPURLResponse *r)
 		NSHTTPCookieStorage *jar = config->_cookies;
 		if (q.HTTPShouldHandleCookies && config->_setCookies && jar)
 			[jar setCookies:[NSHTTPCookie cookiesWithResponseHeaderFields:response.allHeaderFields forURL:q.URL] forURL:q.URL mainDocumentURL:q.mainDocumentURL ?: q.URL];
-		NSInteger s = response.statusCode;
+		s = response.statusCode;
 		if (s == 401 && !givenAuthorization) {
 			if ([self _cfnChallenge:trying request:q response:response code:&code])
 				continue;
@@ -1351,22 +1456,23 @@ static BOOL storable(NSHTTPURLResponse *r)
 				break;
 		} else
 			[self _cfnKnow:trying url:q.URL];
-		NSString *location = CFNHeaderValue(response.allHeaderFields, @"Location");
-		if (!(location && (s == 301 || s == 302 || s == 303 || s == 307 || s == 308)))
+		}
+		NSString *location = protocol ? nil : CFNHeaderValue(response.allHeaderFields, @"Location");
+		if (!moved && !(location && (s == 301 || s == 302 || s == 303 || s == 307 || s == 308)))
 			break;
 		if (hops++ >= 20) {
 			code = NSURLErrorHTTPTooManyRedirects;
 			break;
 		}
-		NSURL *next = [[NSURL URLWithString:location relativeToURL:q.URL] absoluteURL];
+		NSURL *next = moved ? moved.URL : [[NSURL URLWithString:location relativeToURL:q.URL] absoluteURL];
 		if (!next) {
 			code = NSURLErrorBadServerResponse;
 			break;
 		}
-		NSMutableURLRequest *n = [q mutableCopy];
+		NSMutableURLRequest *n = [(moved ?: q) mutableCopy];
 		n.URL = next;
 		NSString *m = q.HTTPMethod;
-		if ((s == 303 && ![m isEqual:@"HEAD"]) || ((s == 301 || s == 302) && [m isEqual:@"POST"])) {
+		if (!moved && ((s == 303 && ![m isEqual:@"HEAD"]) || ((s == 301 || s == 302) && [m isEqual:@"POST"]))) {
 			n.HTTPMethod = @"GET";
 			n.HTTPBody = nil;
 			[n setValue:nil forHTTPHeaderField:@"Content-Type"];
@@ -1390,6 +1496,14 @@ static BOOL storable(NSHTTPURLResponse *r)
 		} else
 			q = n;
 		@synchronized (self) { _current = [q copy]; }
+		/* the request a redirect leads to is not made canonical again */
+		protocol = [self _cfnProtocolFor:q];
+		if (!protocol) {
+			code = NSURLErrorUnsupportedURL;
+			break;
+		}
+		if (protocol == [_NSURLHTTPProtocol class])
+			protocol = Nil;
 		trying = [CFNTrying new];
 		trying->rejected = [NSMutableSet set];
 		_authorization = nil;
@@ -1403,11 +1517,12 @@ static BOOL storable(NSHTTPURLResponse *r)
 		_response = response;
 		_expectedReceive = response.expectedContentLength;
 		_received = fromCache ? data.length : wire;
-		if (!fromCache && get && _kind != KIND_DOWNLOAD && (response.statusCode == 200 || storable(response))) {
+		BOOL kept = protocol ? offerIt : response.statusCode == 200 || storable(response);
+		if (!fromCache && get && _kind != KIND_DOWNLOAD && kept) {
 			NSCachedURLResponse *c = [[NSCachedURLResponse alloc] initWithResponse:response data:data];
 			if (!_handler && [delegate respondsToSelector:@selector(URLSession:dataTask:willCacheResponse:completionHandler:)])
 				offer = c;	/* the delegate has a word, after it has had the data: also about an answer that will not be kept */
-			else if (storable(response))
+			else if (!protocol && storable(response))
 				[config->_cache storeCachedResponse:c forRequest:q];
 		}
 	}
@@ -1450,7 +1565,7 @@ static BOOL storable(NSHTTPURLResponse *r)
 				}];
 			}];
 			dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-			if (kept && storable(response))
+			if (kept && [response respondsToSelector:@selector(statusCode)] && storable(response))
 				[config->_cache storeCachedResponse:kept forRequest:q];
 		}
 		if (!code && _kind == KIND_DOWNLOAD && [delegate respondsToSelector:@selector(URLSession:downloadTask:didFinishDownloadingToURL:)])
@@ -1458,6 +1573,12 @@ static BOOL storable(NSHTTPURLResponse *r)
 	}
 
 	NSError *error = code ? [self _cfnError:code] : nil;
+	if (failed) {	/* the class's error, with the task's two keys */
+		NSMutableDictionary *info = [failed.userInfo mutableCopy] ?: [NSMutableDictionary dictionary];
+		info[@"_NSURLErrorFailingURLSessionTaskErrorKey"] = _name;
+		info[@"_NSURLErrorRelatedURLSessionTaskErrorKey"] = @[_name];
+		error = [NSError errorWithDomain:failed.domain code:failed.code userInfo:info];
+	}
 	id handler = _handler;
 	[self _cfnOnQueue:^{
 		self->_error = error;
@@ -1496,6 +1617,7 @@ static NSURLSession *sharedSession;
 	dispatch_once(&once, ^{
 		sharedSession = [[NSURLSession alloc] _initCFN:[NSURLSessionConfiguration defaultSessionConfiguration] delegate:nil queue:nil];
 		sharedSession->_shared = YES;
+		sharedSession->_registered = YES;
 	});
 	return sharedSession;
 }
@@ -1523,6 +1645,7 @@ static NSURLSession *sharedSession;
 	return self;
 }
 
+- (void)_cfnUseRegistered { _registered = YES; }
 - (NSOperationQueue *)delegateQueue { return _queue; }
 - (id<NSURLSessionDelegate>)delegate { return _delegate; }
 - (NSURLSessionConfiguration *)configuration { return [_configuration copy]; }

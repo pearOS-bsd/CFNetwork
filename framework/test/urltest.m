@@ -2,6 +2,8 @@
  * the names PEAR... (test/run-url.sh), so that both can live in one process.  The output of the two runs must be equal. */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static BOOL ours;
 static NSString *base;
@@ -1006,6 +1008,9 @@ static void spin(Conn *d, double limit)
 		[[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
 }
 
+/* in the protocol section another thread asks the classes while the load is made */
+static BOOL raced;
+
 static void load(NSString *title, NSURLRequest *q, NSString *how, NSArray *answers, BOOL refuse)
 {
 	Conn *d = [Conn new];
@@ -1014,7 +1019,7 @@ static void load(NSString *title, NSURLRequest *q, NSString *how, NSArray *answe
 	d.refuse = refuse;
 	P(@"== %@ %@", title, portless(q.URL.absoluteString));
 	NSURLConnection *c = [[C(@"NSURLConnection") alloc] initWithRequest:q delegate:d];
-	P(@"made %d original %@", c != nil, portless(c.originalRequest.URL.absoluteString));
+	if (!raced) P(@"made %d original %@", c != nil, portless(c.originalRequest.URL.absoluteString));
 	spin(d, 15);
 }
 
@@ -1104,6 +1109,358 @@ static void connection(void)
 	P(@"finished %d", d.finished);
 }
 
+/* ---- NSURLProtocol: a program's own protocol classes.  URLs of the host "p" are theirs; the path says what the class does.  The classes are made at run time,
+ * under the NSURLProtocol of the side that is tested. */
+static NSString *plainName(Class c)
+{
+	NSString *n = NSStringFromClass(c);
+	return [n hasPrefix:@"PEAR"] ? [n substringFromIndex:4] : n;
+}
+
+static int startedLoads, stoppedLoads;
+
+/* the system asks some classes the same thing several times */
+static void asked_(NSString *line)
+{
+	static NSString *last;
+	if (![line isEqual:last]) P(@"%@", line);
+	last = line;
+}
+
+static void stops(void)
+{
+	[NSThread sleepForTimeInterval:0.3];
+	P(@"stopped %d", stoppedLoads);
+	stoppedLoads = 0;
+	asked_(@"--");
+}
+
+@interface Proto : NSObject
+@end
+@implementation Proto
++ (BOOL)canInitWithRequest:(NSURLRequest *)r
+{
+	if (![r.URL.host isEqual:@"p"]) return NO;
+	asked_([NSString stringWithFormat:@"  %@ canInitWithRequest %@ %@", NSStringFromClass(self), r.HTTPMethod, r.URL.path]);
+	return ![r.URL.path isEqual:@"/declined"] && !([r.URL.path isEqual:@"/second"] && [NSStringFromClass(self) isEqual:@"ProtoA"]);
+}
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)r
+{
+	P(@"  %@ canonical %@", NSStringFromClass(self), r.URL.path);
+	NSMutableURLRequest *m = [r mutableCopy];
+	[m setValue:@"yes" forHTTPHeaderField:@"X-Canonical"];
+	return m;
+}
++ (BOOL)requestIsCacheEquivalent:(NSURLRequest *)a toRequest:(NSURLRequest *)b
+{
+	P(@"  %@ cacheEquivalent", NSStringFromClass(self));
+	return YES;
+}
+- (void)answer:(NSString *)body policy:(NSURLCacheStoragePolicy)policy
+{
+	NSURLProtocol *me = (NSURLProtocol *)self;
+	NSURLResponse *r = [[C(@"NSHTTPURLResponse") alloc] initWithURL:me.request.URL statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:@{@"Content-Type": @"text/x-p; charset=utf-8", @"Cache-Control": @"max-age=100"}];
+	[me.client URLProtocol:me didReceiveResponse:r cacheStoragePolicy:policy];
+	for (NSString *piece in [body componentsSeparatedByString:@"+"])
+		[me.client URLProtocol:me didLoadData:[piece dataUsingEncoding:NSUTF8StringEncoding]];
+	[me.client URLProtocolDidFinishLoading:me];
+}
+- (void)startLoading
+{
+	NSURLProtocol *me = (NSURLProtocol *)self;
+	NSURLRequest *q = me.request;
+	NSString *path = q.URL.path;
+	startedLoads++;
+	P(@"  %@ startLoading %@ %@ canonical %@ cached %@ client %d main %d runloop %d extra %@", NSStringFromClass(object_getClass(self)), q.HTTPMethod, path, [q valueForHTTPHeaderField:@"X-Canonical"],
+		me.cachedResponse ? @"yes" : @"no", me.client != nil, NSThread.isMainThread, [NSRunLoop currentRunLoop].currentMode != nil, [q valueForHTTPHeaderField:@"X-Extra"]);
+	if ([path isEqual:@"/fail"])
+		[me.client URLProtocol:me didFailWithError:[NSError errorWithDomain:@"MyDomain" code:7 userInfo:@{@"k": @"v"}]];
+	else if ([path isEqual:@"/redirect"]) {
+		NSURLResponse *r = [[C(@"NSHTTPURLResponse") alloc] initWithURL:q.URL statusCode:302 HTTPVersion:@"HTTP/1.1" headerFields:@{@"Location": @"test://p/after"}];
+		[me.client URLProtocol:me wasRedirectedToRequest:[C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:@"test://p/after"]] redirectResponse:r];
+	} else if ([path isEqual:@"/auth"]) {
+		NSURLProtectionSpace *space = [[C(@"NSURLProtectionSpace") alloc] initWithHost:@"p" port:1 protocol:@"test" realm:@"r" authenticationMethod:NSURLAuthenticationMethodHTTPBasic];
+		NSURLAuthenticationChallenge *ch = [[C(@"NSURLAuthenticationChallenge") alloc] initWithProtectionSpace:space proposedCredential:nil previousFailureCount:0 failureResponse:nil error:nil sender:(id)self];
+		[me.client URLProtocol:me didReceiveAuthenticationChallenge:ch];
+	} else if ([path isEqual:@"/never"])
+		;
+	else if ([path isEqual:@"/later"]) {
+		[NSTimer scheduledTimerWithTimeInterval:0.2 target:self selector:@selector(late:) userInfo:nil repeats:NO];
+	} else if ([path isEqual:@"/cache"])
+		[self answer:[NSString stringWithFormat:@"kept %d", startedLoads] policy:NSURLCacheStorageAllowed];
+	else if ([path isEqual:@"/cachedok"]) {
+		if (me.cachedResponse) [me.client URLProtocol:me cachedResponseIsValid:me.cachedResponse], [me.client URLProtocolDidFinishLoading:me];
+		else [self answer:@"first" policy:NSURLCacheStorageAllowed];
+	} else
+		[self answer:@"one+two" policy:NSURLCacheStorageNotAllowed];
+}
+- (void)useCredential:(NSURLCredential *)c forAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch { [self answer:[NSString stringWithFormat:@"with %@", c.user] policy:NSURLCacheStorageNotAllowed]; }
+- (void)continueWithoutCredentialForAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch { [self answer:@"without" policy:NSURLCacheStorageNotAllowed]; }
+- (void)cancelAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch { [self answer:@"cancelled" policy:NSURLCacheStorageNotAllowed]; }
+- (void)performDefaultHandlingForAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch { [self answer:@"default" policy:NSURLCacheStorageNotAllowed]; }
+- (void)rejectProtectionSpaceAndContinueWithChallenge:(NSURLAuthenticationChallenge *)ch { [self answer:@"rejected" policy:NSURLCacheStorageNotAllowed]; }
+- (void)late:(NSTimer *)t { [self answer:@"late" policy:NSURLCacheStorageNotAllowed]; }
+- (void)stopLoading
+{
+	stoppedLoads++;
+}
+@end
+
+static Class protoClass(NSString *name)
+{
+	Class c = objc_allocateClassPair(C(@"NSURLProtocol"), name.UTF8String, 0);
+	for (int meta = 0; meta < 2; meta++) {
+		unsigned n = 0;
+		Method *m = class_copyMethodList(meta ? object_getClass([Proto class]) : [Proto class], &n);
+		for (unsigned i = 0; i < n; i++)
+			class_addMethod(meta ? object_getClass(c) : c, method_getName(m[i]), method_getImplementation(m[i]), method_getTypeEncoding(m[i]));
+		free(m);
+	}
+	objc_registerClassPair(c);
+	return c;
+}
+
+@interface ProtoWatch : NSObject <NSURLSessionDataDelegate>
+@property (strong) dispatch_semaphore_t done;
+@end
+@implementation ProtoWatch
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didReceiveChallenge:(NSURLAuthenticationChallenge *)ch completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))h
+{
+	P(@"challenge %@ %@", ch.protectionSpace.authenticationMethod, ch.protectionSpace.realm);
+	h(NSURLSessionAuthChallengeUseCredential, [C(@"NSURLCredential") credentialWithUser:@"bob" password:@"pw" persistence:NSURLCredentialPersistenceNone]);
+}
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t willPerformHTTPRedirection:(NSHTTPURLResponse *)r newRequest:(NSURLRequest *)q completionHandler:(void (^)(NSURLRequest *))h
+{
+	P(@"redirect %ld to %@", (long)r.statusCode, q.URL);
+	h(q);
+}
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveResponse:(NSURLResponse *)r completionHandler:(void (^)(NSURLSessionResponseDisposition))h
+{
+	P(@"didReceiveResponse %@ %@", r.URL.isFileURL ? r.URL.lastPathComponent : r.URL.absoluteString, r.MIMEType);
+	h(NSURLSessionResponseAllow);
+}
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveData:(NSData *)d { P(@"didReceiveData [%@]", [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]); }
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t willCacheResponse:(NSCachedURLResponse *)r completionHandler:(void (^)(NSCachedURLResponse *))h
+{
+	P(@"willCacheResponse %lu policy %lu", (unsigned long)r.data.length, (unsigned long)r.storagePolicy);
+	h(r);
+}
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e
+{
+	P(@"complete received %lld state %ld", t.countOfBytesReceived, (long)t.state);
+	if (e) P(@"error %@ %ld keys %@", e.domain, (long)e.code, [[e.userInfo.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@" "]);
+	dispatch_semaphore_signal(self.done);
+}
+@end
+
+static void pfetch(NSURLSession *s, NSString *url)
+{
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	P(@"== %@", [url stringByReplacingOccurrencesOfString:base withString:@"BASE"]);
+	[[s dataTaskWithURL:[NSURL URLWithString:url] completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+		if (e) P(@"error %@ %ld keys %@", e.domain, (long)e.code, [[e.userInfo.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@" "]);
+		else P(@"status %ld url %@ data [%@]", (long)((NSHTTPURLResponse *)r).statusCode, [r.URL.absoluteString stringByReplacingOccurrencesOfString:base withString:@"BASE"], [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]);
+		dispatch_semaphore_signal(done);
+	}] resume];
+	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) P(@"no answer");
+	stops();
+}
+
+static void protocol(void)
+{
+	Class A = protoClass(@"ProtoA"), B = protoClass(@"ProtoB");
+	P(@"register %d %d %d", [C(@"NSURLProtocol") registerClass:[NSString class]], [C(@"NSURLProtocol") registerClass:A], [C(@"NSURLProtocol") registerClass:A]);
+
+	NSMutableURLRequest *m = [C(@"NSMutableURLRequest") requestWithURL:[NSURL URLWithString:@"test://p/x"]];
+	P(@"property %@", [C(@"NSURLProtocol") propertyForKey:@"k" inRequest:m]);
+	[C(@"NSURLProtocol") setProperty:@"v" forKey:@"k" inRequest:m];
+	NSURLRequest *copy = [m copy];
+	P(@"property %@ copy %@ headers %lu equal %d", [C(@"NSURLProtocol") propertyForKey:@"k" inRequest:m], [C(@"NSURLProtocol") propertyForKey:@"k" inRequest:copy],
+		(unsigned long)m.allHTTPHeaderFields.count, [m isEqual:[C(@"NSURLRequest") requestWithURL:m.URL]]);
+	[C(@"NSURLProtocol") removePropertyForKey:@"k" inRequest:m];
+	P(@"property %@ copy %@", [C(@"NSURLProtocol") propertyForKey:@"k" inRequest:m], [C(@"NSURLProtocol") propertyForKey:@"k" inRequest:copy]);
+
+	for (NSString *which in @[@"default", @"ephemeral"]) {
+		NSURLSessionConfiguration *c = [which isEqual:@"default"] ? [C(@"NSURLSessionConfiguration") defaultSessionConfiguration] : [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+		NSMutableArray *names = [NSMutableArray array];
+		for (Class k in c.protocolClasses) [names addObject:plainName(k)];
+		P(@"%@ classes %@", which, [names componentsJoinedByString:@" "]);
+	}
+
+	P(@"-- shared session, ProtoA registered");
+	NSURLSession *shared = [C(@"NSURLSession") sharedSession];
+	pfetch(shared, @"test://p/x");
+	pfetch(shared, @"http://p/x");
+	pfetch(shared, @"test://p/declined");
+	pfetch(shared, @"http://p/later");
+
+	P(@"-- own ephemeral session, ProtoA registered");
+	NSURLSession *own = [C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration]];
+	pfetch(own, @"test://p/x");
+
+	P(@"-- session with protocolClasses ProtoB ProtoA");
+	NSURLSessionConfiguration *c = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+	c.protocolClasses = [@[B, A] arrayByAddingObjectsFromArray:c.protocolClasses];
+	c.HTTPAdditionalHeaders = @{@"X-Extra": @"session"};
+	NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:c];
+	pfetch(s, @"test://p/x");
+	pfetch(s, @"test://p/second");
+	pfetch(s, @"test://p/fail");
+	pfetch(s, @"test://p/redirect");
+	pfetch(s, @"test://p/cache");
+	pfetch(s, @"test://p/cache");
+	pfetch(s, @"test://p/cachedok");
+	pfetch(s, @"test://p/cachedok");
+	pfetch(s, @"test://p/auth");
+	pfetch(s, [base stringByAppendingString:@"/hello"]);
+	NSURLSessionConfiguration *only = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+	only.protocolClasses = @[B];
+	pfetch([C(@"NSURLSession") sessionWithConfiguration:only], [base stringByAppendingString:@"/hello"]);
+	pfetch([C(@"NSURLSession") sessionWithConfiguration:only], @"data:,x");
+	pfetch([C(@"NSURLSession") sessionWithConfiguration:only], @"file:///System/Library/CoreServices/nothing-there");
+	pfetch([C(@"NSURLSession") sessionWithConfiguration:only], @"about:blank");
+	only.protocolClasses = nil;
+	P(@"none %lu", (unsigned long)only.protocolClasses.count);
+
+	P(@"-- with a delegate");
+	ProtoWatch *w = [ProtoWatch new];
+	w.done = dispatch_semaphore_create(0);
+	NSURLSession *d = [C(@"NSURLSession") sessionWithConfiguration:c delegate:w delegateQueue:nil];
+	for (NSString *u in @[@"test://p/x", @"test://p/redirect", @"test://p/fail", @"test://p/cache", @"test://p/auth"]) {
+		P(@"== %@", u);
+		[[d dataTaskWithURL:[NSURL URLWithString:u]] resume];
+		if (dispatch_semaphore_wait(w.done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) P(@"no answer");
+		stops();
+	}
+	P(@"== cancelled");
+	NSURLSessionDataTask *t = [d dataTaskWithURL:[NSURL URLWithString:@"test://p/never"]];
+	[t resume];
+	[NSThread sleepForTimeInterval:0.5];
+	[t cancel];
+	if (dispatch_semaphore_wait(w.done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) P(@"no answer");
+	stops();
+
+	P(@"-- NSURLConnection, ProtoA registered");
+	P(@"can %d %d", [C(@"NSURLConnection") canHandleRequest:[C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:@"test://p/x"]]],
+		[C(@"NSURLConnection") canHandleRequest:[C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:@"test://q/x"]]]);
+	synchronous([C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:@"test://p/x"]]);
+	raced = YES;
+	load(@"delegate", [C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:@"test://p/x"]], @"none", nil, NO);
+	stops();
+	load(@"redirect", [C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:@"test://p/redirect"]], @"none", nil, NO);
+	stops();
+	[C(@"NSURLProtocol") unregisterClass:A];
+	synchronous([C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:@"test://p/x"]]);
+}
+
+/* ---- data: and file: URLs ---- */
+static NSString *localRoot;
+
+static NSString *clean(NSString *s)
+{
+	return [s stringByReplacingOccurrencesOfString:localRoot withString:@"DIR"];
+}
+
+static void localShow(NSData *d, NSURLResponse *r, NSError *e)
+{
+	if (e) {
+		P(@"error %@ %ld says %@ keys %@", e.domain, (long)e.code, clean(e.localizedDescription), [[e.userInfo.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@" "]);
+		NSError *u = e.userInfo[NSUnderlyingErrorKey];
+		if (u) P(@"under %@ %ld", u.domain, (long)u.code);
+		P(@"url %@", clean([[e.userInfo[NSURLErrorFailingURLStringErrorKey] description] ?: @"(none)" description]));
+	}
+	if (r) {
+		P(@"class %@ url %@", [r respondsToSelector:@selector(statusCode)] ? @"http" : @"plain", clean(r.URL.absoluteString));
+		P(@"mime %@ length %lld encoding %@ file %@", r.MIMEType, r.expectedContentLength, r.textEncodingName, clean(r.suggestedFilename));
+	}
+	if (d) P(@"data %lu [%@]", (unsigned long)d.length, d.length > 100 ? @"long" : [[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding]);
+	else P(@"data nil");
+}
+
+static void localFetch(NSURLSession *s, NSURLRequest *q)
+{
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	P(@"== %@ %@", q.HTTPMethod, clean(q.URL.absoluteString));
+	[[s dataTaskWithRequest:q completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) { localShow(d, r, e); dispatch_semaphore_signal(done); }] resume];
+	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) P(@"no answer");
+}
+
+static void local(void)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	localRoot = [[NSTemporaryDirectory() stringByAppendingPathComponent:@"urltest-local"] stringByResolvingSymlinksInPath];
+	[fm createDirectoryAtPath:[localRoot stringByAppendingPathComponent:@"sub"] withIntermediateDirectories:YES attributes:nil error:NULL];
+	NSDictionary *files = @{@"a.txt": @"plain text\n", @"b.html": @"<html><body>x</body></html>", @"c.png": @"png?", @"noext": @"some bytes", @"d.xyzzy": @"<?xml version=\"1.0\"?>",
+		@"html": @"<!DOCTYPE html><p>y", @"empty.txt": @"", @"with space.json": @"{}", @"e.tar.gz": @"zz", @"secret": @"no"};
+	for (NSString *n in files)
+		[[files[n] dataUsingEncoding:NSISOLatin1StringEncoding] writeToFile:[localRoot stringByAppendingPathComponent:n] atomically:NO];
+	chmod([localRoot stringByAppendingPathComponent:@"secret"].fileSystemRepresentation, 0);
+	/* what the first bytes say */
+	static const struct { const char *name, *bytes; int n; } kinds[] = {
+		{"s1", "\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16}, {"s2", "\xff\xd8\xff\xe0\0\x10JFIF\0", 11}, {"s3", "GIF89a\x01\0\x01\0", 10}, {"s4", "%PDF-1.4\n", 9},
+		{"s5", "%!PS-Adobe\n", 11}, {"s6", "  \n<HTML><body>", 15}, {"s7", "<head><title>t", 14}, {"s8", "\0\x01\x02\x03\xfe", 5}, {"s9", "{\"a\":1}", 7}, {"s10", "PK\x03\x04\x14\0", 6},
+		{"s11", "\x1f\x8b\x08\0\0\0", 6}, {"s12", "<svg xmlns=\"x\">", 15}, {"b.xyzzy", "\0\x01\x02", 3}, {"h.txt", "<html>x", 7}, {"p.jpg", "\x89PNG\r\n\x1a\n", 8}, {"d.plist", "bplist00", 8},
+		{"e.mp3", "ID3", 3}, {"f.mp4", "x", 1}, {"g.zip", "x", 1}, {"i.swift", "x", 1}, {"j.md", "x", 1}, {"k.css", "x", 1}, {"l.js", "x", 1}, {"m.pdf", "x", 1}, {"n.xml", "x", 1}, {"o.svg", "x", 1},
+	};
+	for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++)
+		[[NSData dataWithBytes:kinds[i].bytes length:kinds[i].n] writeToFile:[localRoot stringByAppendingPathComponent:@(kinds[i].name)] atomically:NO];
+
+	NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration]];
+	for (NSString *u in @[@"data:,Hello%20World", @"data:text/html;charset=utf-8,%3Cb%3Ex%3C/b%3E", @"data:;base64,SGVsbG8=", @"data:text/plain;base64,SGVsbG8", @"data:text/plain;base64,!!!!",
+			@"data:image/png;base64,iVBORw0KGgo=", @"data:", @"data:,", @"data:text/plain", @"data:;charset=utf-8,%E2%98%BA", @"data:text/plain;foo=bar;charset=us-ascii,x", @"data:TEXT/HTML;BASE64,PGI+",
+			@"data:;base64,SGV%20sbG8%3D", @"data://text/plain,x", @"data:text/plain,a#b", @"data:text/plain,a?b=1", @"data:foo,x", @"data:;charset=utf-8;base64,eA==", @"data:text/plain;name=n.txt,x",
+			@"about:blank", @"ftp://127.0.0.1:1/x", @"gopher://x/",
+			@"data:text/plain;base64,SGVsbG8==", @"data:text/plain;base64,", @"data:;BaSe64,eA==", @"data:text/plain;base64x,eA==", @"data:%20text/html%20;charset=utf-8,x", @"data:text/plain;charset=%22utf-8%22,x",
+			@"data:,%zz", @"data:;base64,e A==", @"DATA:,x", @"data:text/,x", @"data:;charset=,x"])
+		localFetch(s, [C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:u]]);
+	for (NSString *n in @[@"a.txt", @"b.html", @"c.png", @"noext", @"d.xyzzy", @"html", @"empty.txt", @"with space.json", @"e.tar.gz", @"sub", @"missing", @"secret", @"a.txt/x",
+			@"s1", @"s2", @"s3", @"s4", @"s5", @"s6", @"s7", @"s8", @"s9", @"s10", @"s11", @"s12", @"b.xyzzy", @"h.txt", @"p.jpg", @"d.plist", @"e.mp3", @"f.mp4", @"g.zip", @"i.swift", @"j.md", @"k.css", @"l.js", @"m.pdf", @"n.xml", @"o.svg"])
+		localFetch(s, [C(@"NSURLRequest") requestWithURL:[NSURL fileURLWithPath:[localRoot stringByAppendingPathComponent:n]]]);
+	for (NSString *u in @[@"file://localhost%@/a.txt", @"file://example.com%@/a.txt", @"file://%@/a.txt?q=1#f"])
+		localFetch(s, [C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:u, localRoot]]]);
+	NSURL *a = [NSURL fileURLWithPath:[localRoot stringByAppendingPathComponent:@"a.txt"]];
+	for (NSString *m in @[@"HEAD", @"POST", @"DELETE"]) {
+		NSMutableURLRequest *q = [C(@"NSMutableURLRequest") requestWithURL:a];
+		q.HTTPMethod = m;
+		localFetch(s, q);
+		q.URL = [NSURL URLWithString:@"data:,x"];
+		localFetch(s, q);
+	}
+	NSMutableURLRequest *ranged = [C(@"NSMutableURLRequest") requestWithURL:a];
+	[ranged setValue:@"bytes=2-4" forHTTPHeaderField:@"Range"];
+	localFetch(s, ranged);
+
+	ProtoWatch *w = [ProtoWatch new];
+	w.done = dispatch_semaphore_create(0);
+	NSURLSession *d = [C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration] delegate:w delegateQueue:nil];
+	for (NSURL *u in @[[NSURL URLWithString:@"data:text/plain,abc"], a]) {
+		P(@"== delegate %@", clean(u.absoluteString));
+		[[d dataTaskWithURL:u] resume];
+		if (dispatch_semaphore_wait(w.done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) P(@"no answer");
+	}
+	for (NSURL *u in @[[NSURL URLWithString:@"data:text/plain,abc"], a, [NSURL URLWithString:@"file:///nonexistent"]]) {
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		P(@"== download %@", clean(u.absoluteString));
+		[[s downloadTaskWithURL:u completionHandler:^(NSURL *loc, NSURLResponse *r, NSError *e) {
+			localShow(loc ? [NSData dataWithContentsOfURL:loc] : nil, r, e);
+			dispatch_semaphore_signal(done);
+		}] resume];
+		dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+	}
+	for (NSString *u in @[@"data:text/plain,abc", a.absoluteString, @"file:///nonexistent"]) {
+		NSURLResponse *r = nil;
+		NSError *e = nil;
+		NSURLRequest *q = [C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:u]];
+		P(@"== connection %@ can %d", clean(u), [C(@"NSURLConnection") canHandleRequest:q]);
+		NSData *data = [C(@"NSURLConnection") sendSynchronousRequest:q returningResponse:&r error:&e];
+		localShow(data, r, e);
+	}
+	for (NSString *u in @[@"data:,x", @"file:///x", @"about:blank", @"ftp://x/", @"http://x/", @"foo:x"])
+		P(@"can %@ %d", u, [C(@"NSURLConnection") canHandleRequest:[C(@"NSURLRequest") requestWithURL:[NSURL URLWithString:u]]]);
+	chmod([localRoot stringByAppendingPathComponent:@"secret"].fileSystemRepresentation, 0600);
+	[fm removeItemAtPath:localRoot error:NULL];
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -1113,7 +1470,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

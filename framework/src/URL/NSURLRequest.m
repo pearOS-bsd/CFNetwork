@@ -44,6 +44,7 @@ NSString *CFNCanonicalHeader(NSString *name)
 	NSURLRequestCachePolicy _policy;
 	NSURLRequestNetworkServiceType _service;
 	BOOL _cookies, _pipelining, _cellular, _expensive, _constrained;
+	NSDictionary *_properties;
 }
 @end
 
@@ -63,6 +64,7 @@ static void copyInto(NSURLRequest *to, NSURLRequest *from)
 	to->_cellular = from->_cellular;
 	to->_expensive = from->_expensive;
 	to->_constrained = from->_constrained;
+	to->_properties = from->_properties;
 }
 
 @implementation NSURLRequest
@@ -102,6 +104,14 @@ static void copyInto(NSURLRequest *to, NSURLRequest *from)
 	return r;
 }
 
+- (id)_cfnProperty:(NSString *)key { return _properties[key]; }
+- (void)_cfnSetProperty:(id)value forKey:(NSString *)key
+{
+	NSMutableDictionary *d = [_properties mutableCopy] ?: [NSMutableDictionary dictionary];
+	d[key] = value;
+	_properties = d.count ? d : nil;
+}
+
 - (NSURL *)URL { return _url; }
 - (NSURL *)mainDocumentURL { return _mainDocumentURL; }
 - (NSURLRequestCachePolicy)cachePolicy { return _policy; }
@@ -126,7 +136,8 @@ static void copyInto(NSURLRequest *to, NSURLRequest *from)
 		return NO;
 	NSURLRequest *o = other;
 	return (_url == o->_url || [_url isEqual:o->_url]) && (_method == o->_method || [_method isEqual:o->_method]) && (_body == o->_body || [_body isEqual:o->_body]) &&
-		(_headers == o->_headers || [_headers isEqual:o->_headers]) && _policy == o->_policy && _timeout == o->_timeout && _cookies == o->_cookies;
+		(_headers == o->_headers || [_headers isEqual:o->_headers]) && _policy == o->_policy && _timeout == o->_timeout && _cookies == o->_cookies &&
+		(_properties == o->_properties || [_properties isEqual:o->_properties]);
 }
 - (NSUInteger)hash { return _url.hash ^ _method.hash; }
 - (NSString *)description { return [NSString stringWithFormat:@"<%@: %p> { URL: %@ }", NSStringFromClass([self class]), (void *)self, _url]; }

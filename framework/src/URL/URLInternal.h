@@ -7,6 +7,17 @@
 #import <CFNFoundationAdditions.h>
 #endif
 
+/* the run of the test builds these classes beside the system's */
+#if CFN_TEST
+#define _NSURLAppSSOProtocol PEAR_NSURLAppSSOProtocol
+#define _NSURLHTTPProtocol PEAR_NSURLHTTPProtocol
+#define _NSURLDataProtocol PEAR_NSURLDataProtocol
+#define _NSURLFTPProtocol PEAR_NSURLFTPProtocol
+#define _NSURLFileProtocol PEAR_NSURLFileProtocol
+#define NSAboutURLProtocol PEARNSAboutURLProtocol
+#define CFNProtocolLoad PEARProtocolLoad
+#endif
+
 /* the file the process's cookies are kept in, and the folder of its cache: named after the bundle, or the program */
 NSString *CFNProcessName(void);
 /* lower-cased keys, the value of a header whatever the case of its name */
@@ -23,6 +34,54 @@ NSString *CFNCanonicalHeader(NSString *name);
 
 @interface NSURLCache (CFNInternal)
 - (void)_cfnFlush;
+@end
+
+/* the properties NSURLProtocol keeps with a request */
+@interface NSURLRequest (CFNInternal)
+- (id)_cfnProperty:(NSString *)key;
+- (void)_cfnSetProperty:(id)value forKey:(NSString *)key;
+@end
+
+@interface _NSURLAppSSOProtocol : NSURLProtocol
+@end
+@interface _NSURLHTTPProtocol : NSURLProtocol
+@end
+@interface _NSURLDataProtocol : NSURLProtocol
+@end
+@interface _NSURLFTPProtocol : NSURLProtocol
+@end
+@interface _NSURLFileProtocol : NSURLProtocol
+@end
+@interface NSAboutURLProtocol : NSURLProtocol
+@end
+@interface NSURLProtocol (CFNInternal)
++ (NSArray *)_cfnRegistered;
+@end
+NSArray *CFNDefaultProtocols(void);
+/* the class, registered or of the system, that takes a request of NSURLConnection */
+Class CFNRegisteredClassFor(NSURLRequest *request);
+/* a property of a request: it has been made canonical */
+#define CFN_CANONICAL @"_CFNCanonical"
+
+/* one load by a protocol class: it is its client; read the results after done */
+@interface CFNProtocolLoad : NSObject <NSURLProtocolClient> {
+@public
+	NSURLProtocol *_protocol;
+	NSURLResponse *_response;
+	NSURLRequest *_redirect;
+	NSMutableData *_data;
+	NSError *_error;
+	NSURLCacheStoragePolicy _policy;
+	dispatch_semaphore_t _done;
+	BOOL _over;
+	void (^_ask)(NSURLAuthenticationChallenge *);
+}
+- (void)start:(Class)cls task:(NSURLSessionTask *)task request:(NSURLRequest *)request;
+- (void)stop;
+@end
+
+@interface NSURLSession (CFNConnection)
+- (void)_cfnUseRegistered;
 @end
 
 /* the certificate check of a server's challenge */

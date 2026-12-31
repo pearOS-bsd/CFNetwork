@@ -135,6 +135,7 @@ extern const float NSURLSessionTaskPriorityDefault, NSURLSessionTaskPriorityLow,
 @end
 
 @interface NSURLSessionTask : NSObject
+- (NSURLRequest *)currentRequest;
 - (void)resume;
 - (void)cancel;
 @end
@@ -162,6 +163,9 @@ extern NSString *const NSURLProtectionSpaceFTP, *const NSURLProtectionSpaceFTPPr
 - (void)useCredential:(NSURLCredential *)credential forAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge;
 - (void)continueWithoutCredentialForAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge;
 - (void)cancelAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge;
+@optional
+- (void)performDefaultHandlingForAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge;
+- (void)rejectProtectionSpaceAndContinueWithChallenge:(NSURLAuthenticationChallenge *)challenge;
 @end
 
 @interface NSURLProtectionSpace : NSObject
@@ -199,6 +203,7 @@ extern NSString *const NSURLCredentialStorageChangedNotification;
 @end
 
 @interface NSURLAuthenticationChallenge : NSObject
+- (id<NSURLAuthenticationChallengeSender>)sender;
 - (instancetype)initWithProtectionSpace:(NSURLProtectionSpace *)space proposedCredential:(NSURLCredential *)credential previousFailureCount:(NSInteger)count
 	failureResponse:(NSURLResponse *)response error:(NSError *)error sender:(id<NSURLAuthenticationChallengeSender>)sender;
 - (instancetype)initWithAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge sender:(id<NSURLAuthenticationChallengeSender>)sender;
@@ -275,6 +280,39 @@ extern NSString *const NSURLCredentialStorageChangedNotification;
 - (void)connection:(NSURLConnection *)c willSendRequestForAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch;
 - (BOOL)connection:(NSURLConnection *)c canAuthenticateAgainstProtectionSpace:(NSURLProtectionSpace *)space;
 - (void)connection:(NSURLConnection *)c didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch;
+@end
+
+/* NSURLProtocol.h */
+@class NSURLProtocol, NSURLRequest, NSMutableURLRequest, NSCachedURLResponse;
+@protocol NSURLProtocolClient <NSObject>
+- (void)URLProtocol:(NSURLProtocol *)protocol wasRedirectedToRequest:(NSURLRequest *)request redirectResponse:(NSURLResponse *)redirect;
+- (void)URLProtocol:(NSURLProtocol *)protocol cachedResponseIsValid:(NSCachedURLResponse *)response;
+- (void)URLProtocol:(NSURLProtocol *)protocol didReceiveResponse:(NSURLResponse *)response cacheStoragePolicy:(NSURLCacheStoragePolicy)policy;
+- (void)URLProtocol:(NSURLProtocol *)protocol didLoadData:(NSData *)data;
+- (void)URLProtocolDidFinishLoading:(NSURLProtocol *)protocol;
+- (void)URLProtocol:(NSURLProtocol *)protocol didFailWithError:(NSError *)error;
+- (void)URLProtocol:(NSURLProtocol *)protocol didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge;
+- (void)URLProtocol:(NSURLProtocol *)protocol didCancelAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge;
+@end
+
+@interface NSURLProtocol : NSObject
++ (BOOL)registerClass:(Class)c;
++ (void)unregisterClass:(Class)c;
+- (instancetype)initWithRequest:(NSURLRequest *)request cachedResponse:(NSCachedURLResponse *)cached client:(id<NSURLProtocolClient>)client;
+- (instancetype)initWithTask:(NSURLSessionTask *)task cachedResponse:(NSCachedURLResponse *)cached client:(id<NSURLProtocolClient>)client;
+- (NSURLRequest *)request;
+- (NSCachedURLResponse *)cachedResponse;
+- (id<NSURLProtocolClient>)client;
+- (NSURLSessionTask *)task;
++ (BOOL)canInitWithRequest:(NSURLRequest *)request;
++ (BOOL)canInitWithTask:(NSURLSessionTask *)task;
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request;
++ (BOOL)requestIsCacheEquivalent:(NSURLRequest *)a toRequest:(NSURLRequest *)b;
+- (void)startLoading;
+- (void)stopLoading;
++ (id)propertyForKey:(NSString *)key inRequest:(NSURLRequest *)request;
++ (void)setProperty:(id)value forKey:(NSString *)key inRequest:(NSMutableURLRequest *)request;
++ (void)removePropertyForKey:(NSString *)key inRequest:(NSMutableURLRequest *)request;
 @end
 
 #endif

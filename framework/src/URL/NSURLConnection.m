@@ -49,6 +49,7 @@ typedef void (^CFNChallengeAnswer)(NSURLSessionAuthChallengeDisposition, NSURLCr
 	NSMutableArray *_loops;		/* [run loop, mode] */
 	CFRunLoopSourceRef _source;	/* keeps the run loop running while the connection waits */
 	BOOL _started, _over, _authCancelled;
+	Class _protocol;
 }
 @end
 
@@ -86,6 +87,7 @@ static NSURLSession *connectionSession(void)
 		NSOperationQueue *q = [NSOperationQueue new];
 		q.maxConcurrentOperationCount = 1;
 		session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration] delegate:router delegateQueue:q];
+		[session _cfnUseRegistered];
 	});
 	return session;
 }
@@ -193,8 +195,7 @@ static NSURLSession *connectionSession(void)
 @implementation NSURLConnection
 + (BOOL)canHandleRequest:(NSURLRequest *)request
 {
-	NSString *s = request.URL.scheme.lowercaseString;
-	return [s isEqual:@"http"] || [s isEqual:@"https"];
+	return CFNRegisteredClassFor(request) != Nil;
 }
 + (NSURLConnection *)connectionWithRequest:(NSURLRequest *)request delegate:(id)delegate
 {
@@ -207,6 +208,7 @@ static NSURLSession *connectionSession(void)
 		_current = _original;
 		_delegate = delegate;
 		_loops = [NSMutableArray array];
+		_protocol = CFNRegisteredClassFor(request);
 		if (start)
 			[self start];
 	}
@@ -281,6 +283,12 @@ static void nothing(void *info) {}
 	}
 	[self _cfnDeliver:^{
 		NSURLRequest *q = self->_original;
+		/* a protocol class makes the request canonical before the delegate sees it */
+		if (self->_protocol && self->_protocol != [_NSURLHTTPProtocol class]) {
+			NSMutableURLRequest *m = [[self->_protocol canonicalRequestForRequest:q] mutableCopy];
+			[NSURLProtocol setProperty:@YES forKey:CFN_CANONICAL inRequest:m];
+			q = m;
+		}
 		if ([self->_delegate respondsToSelector:@selector(connection:willSendRequest:redirectResponse:)])
 			q = [self->_delegate connection:self willSendRequest:q redirectResponse:nil];
 		if (!q || self->_over)
@@ -319,7 +327,7 @@ static void nothing(void *info) {}
 static void load(NSURLRequest *request, void (^done)(NSURLResponse *, NSData *, NSError *))
 {
 	[[connectionSession() dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-		if (!error && ((NSHTTPURLResponse *)response).statusCode == 401) {
+		if (!error && [response respondsToSelector:@selector(statusCode)] && ((NSHTTPURLResponse *)response).statusCode == 401) {
 			NSDictionary *info = @{NSURLErrorFailingURLErrorKey: request.URL, NSURLErrorFailingURLStringErrorKey: request.URL.absoluteString,
 				NSUnderlyingErrorKey: [NSError errorWithDomain:(__bridge NSString *)kCFErrorDomainCFNetwork code:NSURLErrorUserCancelledAuthentication userInfo:nil]};
 			done(nil, data, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorUserCancelledAuthentication userInfo:info]);
