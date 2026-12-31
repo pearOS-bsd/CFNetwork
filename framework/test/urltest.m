@@ -1756,7 +1756,7 @@ static void keyread(void)
 	self.destination = [self.directory stringByAppendingPathComponent:n];
 	[d setDestination:self.destination allowOverwrite:self.overwrite];
 }
-- (void)download:(NSURLDownload *)d didCreateDestination:(NSString *)path { P(@"didCreateDestination %@", [self clean:path]); self.destination = path; }
+- (void)download:(NSURLDownload *)d didCreateDestination:(NSString *)path { P(@"didCreateDestination %@", [path hasPrefix:self.directory] ? [self clean:path] : @"a temporary file"); self.destination = path; }
 - (void)download:(NSURLDownload *)d didReceiveDataOfLength:(NSUInteger)n
 {
 	if (!self.got) P(@"didReceiveData %d", n > 0);
@@ -1869,6 +1869,12 @@ static void stream(void)
 		}
 		P(@"== handler %@", p);
 		fetch([C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration]], [C(@"NSURLRequest") requestWithURL:U(p)]);
+	}
+	for (NSString *p in @[@"/gzip", @"/deflate", @"/hello"]) {
+		d.over = NO;
+		P(@"== whole %@", p);
+		[[s dataTaskWithURL:U(p)] resume];
+		dispatch_semaphore_wait(d.done, DISPATCH_TIME_FOREVER);
 	}
 	P(@"== cancelled while the body comes");
 	d.over = NO;

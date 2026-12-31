@@ -1100,7 +1100,9 @@ send:
 			}
 		}
 
-		if ((error = [self _cfnHeaders:status headers:headers request:q body:body]))
+		/* a coded body of a known length is waited for whole: the delegate is told the length of what it will get */
+		if (!(CFNHeaderValue(headers, @"Content-Encoding") && CFNHeaderValue(headers, @"Content-Length"))
+				&& (error = [self _cfnHeaders:status headers:headers request:q body:body]))
 			goto out;
 		NSMutableData *raw = [NSMutableData data];
 		BOOL none = [q.HTTPMethod.uppercaseString isEqual:@"HEAD"] || status == 204 || status == 304;
@@ -1151,6 +1153,8 @@ send:
 				if ((error = [self _cfnReceive:&c into:in end:&end]))
 					goto out;
 				_received = MIN(in.length, want);
+				if (in.length < want && !end && CFReadStreamHasBytesAvailable(c.in))
+					continue;	/* what is there already is given at once */
 				if ((error = [self _cfnPiece:in length:(NSUInteger)MIN(in.length, want)]))
 					goto out;
 				c.last = CFAbsoluteTimeGetCurrent();
@@ -1778,7 +1782,7 @@ static BOOL storable(NSHTTPURLResponse *r)
 	if (!code) {
 		_response = response;
 		_expectedReceive = response.expectedContentLength;
-		_received = fromCache || _responded ? data.length : wire;
+		_received = fromCache || _streams ? data.length : wire;
 		BOOL kept = protocol ? offerIt : response.statusCode == 200 || storable(response);
 		if (!fromCache && get && _kind != KIND_DOWNLOAD && kept) {
 			NSCachedURLResponse *c = [[NSCachedURLResponse alloc] initWithResponse:response data:data];

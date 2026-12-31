@@ -200,8 +200,7 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"h" * 100000)
             self.wfile.flush()
-            if p == "/half":
-                time.sleep(4)
+            time.sleep(4 if p == "/half" else 0.7)
             self.close_connection = True
         elif p in ("/trickle", "/trickle-gzip", "/trickle-length"):	# three pieces, a pause between them
             pieces = [b"first piece of the body " * 40, b"second piece of the body " * 40, b"third piece of the body " * 40]

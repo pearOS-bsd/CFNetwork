@@ -316,4 +316,31 @@ extern NSString *const NSURLCredentialStorageChangedNotification;
 + (void)removePropertyForKey:(NSString *)key inRequest:(NSMutableURLRequest *)request;
 @end
 
+/* NSURLDownload.h */
+@interface NSURLDownload : NSObject
++ (BOOL)canResumeDownloadDecodedWithEncodingMIMEType:(NSString *)type;
+- (instancetype)initWithRequest:(NSURLRequest *)request delegate:(id)delegate;
+- (instancetype)initWithResumeData:(NSData *)data delegate:(id)delegate path:(NSString *)path;
+- (NSURLRequest *)request;
+- (NSData *)resumeData;
+- (BOOL)deletesFileUponFailure;
+- (void)setDeletesFileUponFailure:(BOOL)deletes;
+- (void)setDestination:(NSString *)path allowOverwrite:(BOOL)overwrite;
+- (void)cancel;
+@end
+
+@interface NSObject (NSURLDownloadDelegate)
+- (void)downloadDidBegin:(NSURLDownload *)download;
+- (NSURLRequest *)download:(NSURLDownload *)download willSendRequest:(NSURLRequest *)request redirectResponse:(NSURLResponse *)response;
+- (void)download:(NSURLDownload *)download didReceiveResponse:(NSURLResponse *)response;
+- (void)download:(NSURLDownload *)download didReceiveDataOfLength:(NSUInteger)length;
+- (void)download:(NSURLDownload *)download decideDestinationWithSuggestedFilename:(NSString *)name;
+- (void)download:(NSURLDownload *)download didCreateDestination:(NSString *)path;
+- (void)downloadDidFinish:(NSURLDownload *)download;
+- (void)download:(NSURLDownload *)download didFailWithError:(NSError *)error;
+- (void)download:(NSURLDownload *)download willSendRequestForAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge;
+- (void)download:(NSURLDownload *)download didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge;
+- (BOOL)download:(NSURLDownload *)download canAuthenticateAgainstProtectionSpace:(NSURLProtectionSpace *)space;
+@end
+
 #endif
