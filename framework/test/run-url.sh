@@ -5,7 +5,7 @@ H="$(cd "$(dirname "$0")" && pwd)"; O="${1:-$H/../out-url}"; mkdir -p "$O"; O="$
 [ $# -ge 1 ] && shift
 R=""
 for c in URLRequest MutableURLRequest URLResponse HTTPURLResponse HTTPCookie HTTPCookieStorage CachedURLResponse URLCache URLSession URLSessionConfiguration \
-	URLSessionTask URLSessionDataTask URLDownload URLCredential URLProtectionSpace URLAuthenticationChallenge URLCredentialStorage URLProtocol URLSessionUploadTask URLSessionDownloadTask URLConnection; do
+	URLSessionTask URLSessionDataTask URLDownload URLCredential URLProtectionSpace URLAuthenticationChallenge URLCredentialStorage URLProtocol URLSessionUploadTask URLSessionDownloadTask URLConnection NetService NetServiceBrowser Host; do
 	R="$R -DNS$c=PEAR$c"
 done
 F="-arch x86_64 -mmacosx-version-min=14.0 -fobjc-arc -w -I$H/../../upstream/nghttp2/include"
@@ -52,7 +52,7 @@ bad=0
 # a server of TLS 1.3 only, for the tls13 section (Python's ssl of macOS has LibreSSL 2.8, without it)
 export TLS13PORT=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 openssl s_server -accept $TLS13PORT -tls1_3 -www -quiet -cert cert.pem -key key.pem > server13.log 2>&1 & SERVER13=$!
-for s in ${*:-request response cookie storage stored session delegate cache cached tls tls13 proxy auth cert h2 connection protocol local reuse download stream}; do
+for s in ${*:-request response cookie storage stored session delegate cache cached tls tls13 proxy auth cert h2 connection protocol local reuse download stream netservice nshost}; do
 	for w in system ours; do
 		# each in its own home, so that cookies and cache are those of this run ("stored" and "cached" read what the run before them wrote)
 		case $s in stored|cached) ;; *) HOMEDIR=$(mktemp -d "$O/home-$w.XXXXXX"); echo "$HOMEDIR" > home-$w.path ;; esac

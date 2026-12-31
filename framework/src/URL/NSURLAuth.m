@@ -384,9 +384,18 @@ static NSURLProtectionSpace *keySpace(NSDictionary *item)
 				users[c.user] = c;
 				all[space] = users;
 			}
-		for (NSURLProtectionSpace *k in _credentials)
-			if (!_keychain || !keyItems(k).count)
-				all[k] = [_credentials[k] copy];
+		for (NSURLProtectionSpace *k in _credentials) {
+			if (_keychain && keyItems(k).count)
+				continue;
+			NSMutableDictionary *users = [_credentials[k] mutableCopy];
+			/* a synchronizable password is not listed, also one the keychain would not take */
+			if (_keychain)
+				for (NSString *user in [users allKeys])
+					if ([users[user] persistence] == NSURLCredentialPersistenceSynchronizable)
+						[users removeObjectForKey:user];
+			if (users.count)
+				all[k] = users;
+		}
 		return all;
 	}
 }

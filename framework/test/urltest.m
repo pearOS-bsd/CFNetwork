@@ -1930,6 +1930,173 @@ static void stream(void)
 	[s invalidateAndCancel];
 }
 
+/* ---- NSNetService, NSNetServiceBrowser: a service of this run is published, found, resolved and watched on this computer */
+@interface Net : NSObject <NSNetServiceDelegate, NSNetServiceBrowserDelegate> {
+@public
+	NSMutableArray *found;
+	NSString *wanted;
+	BOOL done;
+}
+@end
+static NSString *errorLine(NSDictionary *d)
+{
+	return [NSString stringWithFormat:@"code %@ domain %@", d[@"NSNetServicesErrorCode"], d[@"NSNetServicesErrorDomain"]];
+}
+@implementation Net
+- (void)netServiceWillPublish:(NSNetService *)s { P(@"will publish"); }
+- (void)netServiceDidPublish:(NSNetService *)s { P(@"did publish %@ %@ %ld", s.type, s.domain, (long)s.port > 0); done = YES; }
+- (void)netService:(NSNetService *)s didNotPublish:(NSDictionary *)e { P(@"did not publish %@", errorLine(e)); done = YES; }
+- (void)netServiceWillResolve:(NSNetService *)s { P(@"will resolve"); }
+- (void)netServiceDidResolveAddress:(NSNetService *)s
+{
+	if (done)
+		return;
+	P(@"did resolve: addresses %d host %d port %ld txt %@", s.addresses.count > 0, s.hostName.length > 0, (long)s.port,
+		[[NSString alloc] initWithData:s.TXTRecordData ?: [NSData data] encoding:NSASCIIStringEncoding]);
+	done = YES;
+}
+- (void)netService:(NSNetService *)s didNotResolve:(NSDictionary *)e { P(@"did not resolve %@", errorLine(e)); done = YES; }
+- (void)netServiceDidStop:(NSNetService *)s { P(@"service stopped"); }
+- (void)netService:(NSNetService *)s didUpdateTXTRecordData:(NSData *)d
+{
+	P(@"txt is %@", [[NSString alloc] initWithData:d encoding:NSASCIIStringEncoding]);
+	done = YES;
+}
+- (void)netServiceBrowserWillSearch:(NSNetServiceBrowser *)b { P(@"will search"); }
+- (void)netServiceBrowserDidStopSearch:(NSNetServiceBrowser *)b { P(@"search stopped"); }
+- (void)netServiceBrowser:(NSNetServiceBrowser *)b didNotSearch:(NSDictionary *)e { P(@"did not search %@", errorLine(e)); done = YES; }
+- (void)netServiceBrowser:(NSNetServiceBrowser *)b didFindService:(NSNetService *)s moreComing:(BOOL)more
+{
+	if ([s.name isEqual:wanted]) {
+		P(@"found %@ %@ port %ld addresses %lu", s.type, s.domain, (long)s.port, (unsigned long)s.addresses.count);
+		[found addObject:s];
+		done = YES;
+	}
+}
+- (void)netServiceBrowser:(NSNetServiceBrowser *)b didRemoveService:(NSNetService *)s moreComing:(BOOL)more
+{
+	if ([s.name isEqual:wanted]) {
+		P(@"removed, the object found %d", [found indexOfObjectIdenticalTo:s] != NSNotFound);
+		done = YES;
+	}
+}
+- (void)netServiceBrowser:(NSNetServiceBrowser *)b didFindDomain:(NSString *)d moreComing:(BOOL)more
+{
+	if ([d hasPrefix:@"local"]) {
+		P(@"domain %@", d);
+		done = YES;
+	}
+}
+@end
+
+static void until(Net *n, double seconds)
+{
+	NSDate *end = [NSDate dateWithTimeIntervalSinceNow:seconds];
+	while (!n->done && end.timeIntervalSinceNow > 0)
+		[[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+	if (!n->done)
+		P(@"(nothing in %g s)", seconds);
+	n->done = NO;
+}
+
+static void netservice(void)
+{
+	Net *n = [Net new];
+	n->found = [NSMutableArray new];
+	n->wanted = [NSString stringWithFormat:@"pear-%d-%d", getpid(), ours];
+	NSNetService *p = [[C(@"NSNetService") alloc] initWithDomain:@"local." type:@"_peartest._tcp." name:n->wanted port:4321];
+	P(@"name %d type %@ domain %@ port %ld host %@ addresses %@ txt %@ peer %d", [p.name isEqual:n->wanted], p.type, p.domain, (long)p.port, p.hostName, p.addresses, p.TXTRecordData, p.includesPeerToPeer);
+	P(@"set txt %d", [p setTXTRecordData:[[p class] dataFromTXTRecordDictionary:@{@"a": [@"1" dataUsingEncoding:NSASCIIStringEncoding]}]]);
+	p.delegate = n;
+	[p publish];
+	until(n, 10);
+
+	NSNetServiceBrowser *b = [C(@"NSNetServiceBrowser") new];
+	b.delegate = n;
+	[b searchForServicesOfType:@"_peartest._tcp." inDomain:@"local."];
+	until(n, 10);
+	NSNetService *r = n->found.firstObject;
+	r.delegate = n;
+	[r resolveWithTimeout:5];
+	until(n, 10);
+	[r startMonitoring];
+	until(n, 10);
+	[p setTXTRecordData:[[p class] dataFromTXTRecordDictionary:@{@"b": [@"two" dataUsingEncoding:NSASCIIStringEncoding]}]];
+	until(n, 10);
+	/* what else the change brings */
+	[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2]];
+	n->done = NO;
+	[r stopMonitoring];
+	[r stop];
+	[p stop];
+	until(n, 10);
+	[b stop];
+	n->done = NO;
+	until(n, 1);
+	P(@"== twice");
+	NSNetServiceBrowser *t = [C(@"NSNetServiceBrowser") new];
+	t.delegate = n;
+	[t searchForServicesOfType:@"_nobody._tcp." inDomain:@"local."];
+	[t searchForServicesOfType:@"_nobody._tcp." inDomain:@"local."];
+	n->done = NO;
+	until(n, 2);
+	[t stop];
+	until(n, 1);
+
+	P(@"== listening");
+	NSNetService *l = [[C(@"NSNetService") alloc] initWithDomain:@"" type:@"_peartest._tcp" name:[n->wanted stringByAppendingString:@"-l"] port:0];
+	l.delegate = n;
+	[l publishWithOptions:NSNetServiceListenForConnections];
+	until(n, 10);
+	[l stop];
+
+	P(@"== nobody");
+	NSNetService *none = [[C(@"NSNetService") alloc] initWithDomain:@"local." type:@"_peartest._tcp." name:@"nobody-has-this-name"];
+	none.delegate = n;
+	[none resolveWithTimeout:2];
+	[none resolveWithTimeout:2];
+	n->done = NO;
+	until(n, 8);
+	P(@"== bad type");
+	NSNetService *bad = [[C(@"NSNetService") alloc] initWithDomain:@"local." type:@"nonsense" name:@"x" port:1];
+	bad.delegate = n;
+	[bad publish];
+	until(n, 5);
+	P(@"== domains");
+	NSNetServiceBrowser *d = [C(@"NSNetServiceBrowser") new];
+	d.delegate = n;
+	[d searchForBrowsableDomains];
+	until(n, 10);
+	[d stop];
+	NSData *txt = [[C(@"NSNetService") class] dataFromTXTRecordDictionary:@{@"key": [@"v" dataUsingEncoding:NSASCIIStringEncoding]}];
+	P(@"txt data %@", txt);
+	P(@"txt dictionary %@", dictLine([[C(@"NSNetService") class] dictionaryFromTXTRecordData:txt]));
+}
+
+/* ---- NSHost */
+static NSString *sorted(NSArray *a) { return [[a sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@" "]; }
+static void nshost(void)
+{
+	Class H = C(@"NSHost");
+	for (NSString *name in @[@"localhost", @"127.0.0.1", @"::1", @"nohost.invalid"]) {
+		NSHost *h = [H hostWithName:name];
+		P(@"name %@: %@ | %@ | first %@ %@", name, sorted(h.names), sorted(h.addresses), h.name, h.address);
+		P(@"  localized %@", h.localizedName);
+	}
+	for (NSString *a in @[@"127.0.0.1", @"::1", @"192.0.2.55", @"not an address"]) {
+		NSHost *h = [H hostWithAddress:a];
+		P(@"address %@: %@ | %@ | first %@ %@", a, sorted(h.names), sorted(h.addresses), h.name, h.address);
+	}
+	NSHost *c = [H currentHost];
+	P(@"current names %@", sorted(c.names));
+	P(@"current addresses %@", sorted(c.addresses));
+	P(@"current name %@ address %@ localized %@", c.name, c.address, c.localizedName);
+	P(@"equal %d %d %d", [[H hostWithName:@"localhost"] isEqualToHost:[H hostWithAddress:@"127.0.0.1"]], [[H hostWithName:@"127.0.0.1"] isEqual:[H hostWithAddress:@"127.0.0.1"]],
+		[[H hostWithAddress:@"::1"] isEqualToHost:[H hostWithAddress:@"127.0.0.1"]]);
+	P(@"nil %d %d cache %d", [H hostWithName:nil] == nil, [H hostWithAddress:nil] == nil, [H isHostCacheEnabled]);
+}
+
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -1939,7 +2106,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

@@ -22,7 +22,8 @@ else
 	. "$F_/headers-freebsd.sh"
 fi
 SRC="CFNetwork Stream/CFSocketStream Host/CFHost NetServices/CFNetServices NetServices/CFNetServiceBrowser NetServices/CFNetServiceMonitor
-Proxies/ProxySupport HTTP/CFHTTPMessage HTTP/CFHTTPAuthentication SharedCode/CFNetworkSchedule SharedCode/CFNetworkThreadSupport"
+Proxies/ProxySupport HTTP/CFHTTPMessage HTTP/CFHTTPAuthentication HTTP/CFHTTPStream HTTP/CFHTTPFilter
+SharedCode/CFNetConnection SharedCode/CFNetworkSchedule SharedCode/CFNetworkThreadSupport"
 OBJS=""; fail=0
 for f in $SRC; do
 	o="$O/o/$(basename "$f").o"; OBJS="$OBJS $o"

@@ -770,6 +770,202 @@ void *serve_pac(void *x) {
 	}
 }
 
+/* ---- CFReadStreamCreateForHTTPRequest */
+static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static int conns;
+/* one connection, any number of requests: the request is printed with its header lines sorted, the User-Agent left out */
+static void *http_conn(void *x) {
+	int c = (int)(long)x, id = ++conns, nreq = 0;
+	char b[4096];
+	size_t have = 0;
+	for (;;) {
+		char *end;
+		while (!(end = strstr((b[have] = 0, b), "\r\n\r\n"))) {
+			ssize_t n = read(c, b + have, sizeof(b) - 1 - have);
+			if (n <= 0) { close(c); return NULL; }
+			have += n;
+		}
+		*end = 0;
+		size_t head = end + 4 - b;
+		char *cl = strcasestr(b, "\r\nContent-Length:");
+		size_t body = cl ? strtoul(cl + 17, NULL, 10) : 0;
+		while (have < head + body) {
+			ssize_t n = read(c, b + have, sizeof(b) - 1 - have);
+			if (n <= 0) { close(c); return NULL; }
+			have += n;
+		}
+		char path[128] = "", *lines[32], *save = NULL;
+		int count = 0;
+		sscanf(b, "%*s %127s", path);
+		char *first = strtok_r(b, "\r\n", &save), *l;
+		while ((l = strtok_r(NULL, "\r\n", &save)) && count < 32)
+			if (strncasecmp(l, "User-Agent:", 11)) lines[count++] = l;
+		qsort(lines, count, sizeof(*lines), by_name);
+		printf("server conn %d request %d: %s\n", id, ++nreq, first);
+		for (int i = 0; i < count; i++) printf("server   %s\n", lines[i]);
+		if (body) printf("server body %.*s\n", (int)body, b + head);
+		memmove(b, b + head + body, have - head - body);
+		have -= head + body;
+		if (!strcmp(path, "/chunked"))
+			dprintf(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+		else if (!strcmp(path, "/moved"))
+			dprintf(c, "HTTP/1.1 302 Found\r\nLocation: /hello\r\nContent-Length: 4\r\n\r\ngone");
+		else if (!strcmp(path, "/secret") && !strcasestr(lines[0], "Authorization") && !(count > 1 && strcasestr(lines[1], "Authorization")))
+			dprintf(c, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\nContent-Length: 3\r\n\r\nwho");
+		else if (!strcmp(path, "/close")) {
+			dprintf(c, "HTTP/1.0 200 OK\r\n\r\nuntil closed");
+			break;
+		} else if (!strcmp(path, "/short")) {
+			dprintf(c, "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nhalf");
+			break;
+		} else if (!strcmp(path, "/drop"))
+			break;
+		else if (!strncmp(first, "HEAD ", 5))
+			dprintf(c, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+		else
+			dprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello");
+	}
+	close(c);
+	return NULL;
+}
+static void *http_serve(void *x) {
+	for (;;) {
+		int c = accept(listener, NULL, NULL);
+		if (c < 0) return NULL;
+		pthread_t t;
+		pthread_create(&t, NULL, http_conn, (void *)(long)c);
+		pthread_detach(t);
+	}
+}
+typedef CFTypeRef (*ReqFn)(CFAllocatorRef, CFStringRef, CFURLRef, CFStringRef);
+static CFTypeRef http_request(const char *method, const char *path) {
+	static ReqFn make;
+	if (!make) make = (ReqFn)need("CFHTTPMessageCreateRequest");
+	char u[256];
+	snprintf(u, sizeof(u), "http://127.0.0.1:%d%s", port, path);
+	CFStringRef m = CFStringCreateWithCString(NULL, method, kCFStringEncodingUTF8);
+	return make(NULL, m, url(u), CFSTR("HTTP/1.1"));
+}
+F(CFReadStreamRef, CFReadStreamCreateForHTTPRequest, CFAllocatorRef, CFTypeRef);
+static void show_answer(CFReadStreamRef in) {
+	CFTypeRef r = CFReadStreamCopyProperty(in, K(kCFStreamPropertyHTTPResponseHeader));
+	if (r) {
+		CFIndex (*code)(CFTypeRef) = need("CFHTTPMessageGetResponseStatusCode");
+		CFTypeRef (*all)(CFTypeRef) = need("CFHTTPMessageCopyAllHeaderFields");
+		printf("response %ld\n", (long)code(r));
+		show("headers", all(r));
+	} else
+		printf("no response header\n");
+	CFURLRef f = CFReadStreamCopyProperty(in, K(kCFStreamPropertyHTTPFinalURL));
+	if (f) {
+		CFStringRef path = CFURLCopyPath(f);
+		show("final path", path);
+	} else
+		printf("no final URL\n");
+}
+/* open, read to the end without a run loop, print everything */
+static void fetch(CFReadStreamRef in) {
+	UInt8 b[256];
+	CFIndex n = 0, got;
+	int opened = CFReadStreamOpen(in);
+	while ((got = CFReadStreamRead(in, b + n, sizeof(b) - n)) > 0) n += got;
+	printf("open %d\n", opened);
+	printf("read %ld %.*s end %ld status %ld\n", (long)n, (int)n, b, (long)got, (long)CFReadStreamGetStatus(in));
+	CFStreamError e = CFReadStreamGetError(in);
+	printf("stream error %ld/%d\n", (long)e.domain, (int)e.error);
+	if (e.error) show("error", CFReadStreamCopyError(in));
+	show_answer(in);
+}
+static void http_event(CFReadStreamRef s, CFStreamEventType type, void *info) {
+	static int bytes_seen;
+	printf("event %lu\n", (unsigned long)type == kCFStreamEventHasBytesAvailable && bytes_seen++ ? 0UL : (unsigned long)type);
+	if (type == kCFStreamEventHasBytesAvailable) {
+		UInt8 b[256];
+		CFIndex n = CFReadStreamRead(s, b, sizeof(b));
+		printf("event read %ld %.*s\n", (long)n, (int)(n > 0 ? n : 0), b);
+		show_answer(s);
+	}
+	if (type == kCFStreamEventEndEncountered || type == kCFStreamEventErrorOccurred) events_done = 1;
+}
+static void cfhttp(void) {
+	L(CFReadStreamCreateForHTTPRequest);
+	struct sockaddr_in a = { .sin_len = sizeof(a), .sin_family = AF_INET };
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	socklen_t len = sizeof(a);
+	listener = socket(AF_INET, SOCK_STREAM, 0);
+	bind(listener, (void *)&a, sizeof(a));
+	listen(listener, 8);
+	getsockname(listener, (void *)&a, &len);
+	port = ntohs(a.sin_port);
+	pthread_t t;
+	pthread_create(&t, NULL, http_serve, NULL);
+	CFReadStreamRef in;
+	void (*set)(CFTypeRef, CFStringRef, CFStringRef) = need("CFHTTPMessageSetHeaderFieldValue");
+	void (*setbody)(CFTypeRef, CFDataRef) = need("CFHTTPMessageSetBody");
+
+	printf("== get\n");
+	CFTypeRef q = http_request("GET", "/hello");
+	set(q, CFSTR("X-Test"), CFSTR("one"));
+	in = CFReadStreamCreateForHTTPRequest_(NULL, q);
+	printf("status %ld\n", (long)CFReadStreamGetStatus(in));
+	show_answer(in);
+	fetch(in);
+	CFReadStreamClose(in);
+	printf("== post\n");
+	q = http_request("POST", "/hello");
+	setbody(q, CFDataCreate(NULL, (const UInt8 *)"form data", 9));
+	in = CFReadStreamCreateForHTTPRequest_(NULL, q);
+	fetch(in);
+	show("bytes written", CFReadStreamCopyProperty(in, K(kCFStreamPropertyHTTPRequestBytesWrittenCount)));
+	CFReadStreamClose(in);
+	const char *pages[] = { "/chunked", "/close", "/short", "/drop", "/moved", "/secret" };
+	for (int i = 0; i < 6; i++) {
+		printf("== %s\n", pages[i] + 1);
+		in = CFReadStreamCreateForHTTPRequest_(NULL, http_request("GET", pages[i]));
+		fetch(in);
+		CFReadStreamClose(in);
+	}
+	printf("== head\n");
+	in = CFReadStreamCreateForHTTPRequest_(NULL, http_request("HEAD", "/hello"));
+	fetch(in);
+	CFReadStreamClose(in);
+	printf("== autoredirect\n");
+	in = CFReadStreamCreateForHTTPRequest_(NULL, http_request("GET", "/moved"));
+	CFReadStreamSetProperty(in, K(kCFStreamPropertyHTTPShouldAutoredirect), kCFBooleanTrue);
+	fetch(in);
+	CFReadStreamClose(in);
+	printf("== password\n");
+	q = http_request("GET", "/secret");
+	Boolean (*add)(CFTypeRef, CFTypeRef, CFStringRef, CFStringRef, CFStringRef, Boolean) = need("CFHTTPMessageAddAuthentication");
+	printf("add %d\n", add(q, NULL, CFSTR("alice"), CFSTR("secret"), CFSTR("Basic"), false));
+	in = CFReadStreamCreateForHTTPRequest_(NULL, q);
+	fetch(in);
+	CFReadStreamClose(in);
+	printf("== persistent\n");
+	CFReadStreamRef two[2];
+	for (int i = 0; i < 2; i++) {
+		two[i] = CFReadStreamCreateForHTTPRequest_(NULL, http_request("GET", "/hello"));
+		CFReadStreamSetProperty(two[i], K(kCFStreamPropertyHTTPAttemptPersistentConnection), kCFBooleanTrue);
+		fetch(two[i]);
+	}
+	CFReadStreamClose(two[0]); CFReadStreamClose(two[1]);
+	printf("== run loop\n");
+	CFStreamClientContext ctx = { 0, 0, 0, 0, 0 };
+	in = CFReadStreamCreateForHTTPRequest_(NULL, http_request("GET", "/hello"));
+	CFReadStreamSetClient(in, kCFStreamEventOpenCompleted | kCFStreamEventHasBytesAvailable | kCFStreamEventEndEncountered | kCFStreamEventErrorOccurred, http_event, &ctx);
+	CFReadStreamScheduleWithRunLoop(in, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+	events_done = 0;
+	printf("open %d\n", CFReadStreamOpen(in));
+	spin(8, &events_done);
+	CFReadStreamClose(in);
+	printf("== refused\n");
+	close(listener);
+	port = 1;
+	in = CFReadStreamCreateForHTTPRequest_(NULL, http_request("GET", "/hello"));
+	fetch(in);
+	CFReadStreamClose(in);
+}
+
 int main(int argc, char **argv) {
 	if (argc != 3) return 2;
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -779,8 +975,8 @@ int main(int argc, char **argv) {
 	void *any = dlsym(lib, "CFHTTPMessageGetTypeID");
 	if (any && dladdr(any, &info)) fprintf(stderr, "loaded %s\n", info.dli_fname);
 	struct { const char *name; void (*run)(void); } sections[] = { { "constants", constants }, { "message", message }, { "auth", auth },
-		{ "host", host }, { "service", service }, { "stream", stream }, { "tls", tls }, { "proxy", proxy } };
-	for (unsigned i = 0; i < 8; i++)
+		{ "host", host }, { "service", service }, { "stream", stream }, { "tls", tls }, { "proxy", proxy }, { "cfhttp", cfhttp } };
+	for (unsigned i = 0; i < 9; i++)
 		if (!strcmp(argv[2], sections[i].name)) { sections[i].run(); return 0; }
 	return 2;
 }

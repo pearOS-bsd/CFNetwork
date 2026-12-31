@@ -25,5 +25,4 @@ CONST_STRING_DECL(kCFFTPResourceLink, "kCFFTPResourceLink")
 CONST_STRING_DECL(kCFFTPResourceSize, "kCFFTPResourceSize")
 CONST_STRING_DECL(kCFFTPResourceType, "kCFFTPResourceType")
 CONST_STRING_DECL(kCFFTPResourceModDate, "kCFFTPResourceModDate")
-const SInt32 kCFStreamErrorDomainHTTP = 4;
 const SInt32 kCFStreamErrorHTTPConnectionLost = -4;
