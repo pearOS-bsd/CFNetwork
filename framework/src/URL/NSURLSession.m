@@ -5,6 +5,7 @@
  */
 #import "URLInternal.h"
 #import "CFNSocket.h"
+#import "CFNMetrics.h"
 #include <sys/socket.h>
 #import <CFNetwork/CFNetwork.h>
 #import <Security/Security.h>
@@ -167,6 +168,10 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 
 @interface NSURLSessionTask () {
 @public
+	NSMutableArray *_transactions;	/* NSURLSessionTaskTransactionMetrics, one for each request of the task */
+	NSURLSessionTaskTransactionMetrics *_transaction;	/* the one being made */
+	NSDate *_began;
+	NSUInteger _redirects;
 	CFNSocket *_socket;		/* a WebSocket task */
 	CFNLink *_socketLink;		/* its connection once the server has switched */
 	NSData *_socketRest;
@@ -1108,7 +1113,12 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 		CFNH2 *open;
 		@synchronized (_session) { open = _session->_two[pool]; }
 		if (open.usable)
+		{
+			_transaction->_reused = YES;
+			_transaction->_protocol = @"h2";
+			_transaction->_requestStart = _transaction->_requestEnd = [NSDate date];
 			return [self _cfnTwo:open reused:YES request:q body:body response:response data:result wire:wire];
+		}
 	}
 	Connection c = { .timeout = q.timeoutInterval, .last = CFAbsoluteTimeGetCurrent() };
 	NSString *key = [NSString stringWithFormat:@"%@://%@:%u %@:%@", scheme, host.lowercaseString, (unsigned)port, proxyHost, proxyPort];
@@ -1125,9 +1135,12 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 	CFWriteStreamRef out = NULL;
 	NSString *server = [NSString stringWithFormat:@"%@:%ld", host, (long)port];
 	BOOL own = NO;
+	NSURLSessionTaskTransactionMetrics *tm = _transaction;
+	tm->_proxy = proxy != nil;
 	c.link = [self _cfnTake:key];
 	if (c.link) {
 		c.connected = reused = YES;
+		tm->_reused = YES;
 		@synchronized (_session) {
 			_peer = _session->_peers[key];
 		}
@@ -1184,6 +1197,7 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 			CFRelease(context);
 		}
 	}
+	tm->_lookup = tm->_connect = [NSDate date];
 	if (!CFReadStreamOpen(in) || !CFWriteStreamOpen(out)) {
 		error = [self _cfnStreamCode:CFReadStreamGetError(in) connected:NO];
 		goto out;
@@ -1191,6 +1205,8 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 	if (tls) {
 		while (![c.link canWrite]) {
 			CFStreamStatus s = [c.link status];
+			if (!tm->_secure && CFWriteStreamGetStatus(c.link->out) == kCFStreamStatusOpen)
+				tm->_secure = [NSDate date];	/* the socket is connected: the handshake is on */
 			if (c.link.wantsCertificate) {
 				NSURLSession *session = _session;
 				@synchronized (session) { [session->_certified addObject:server]; }
@@ -1207,6 +1223,8 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 			if ((error = [self _cfnWait:&c]))
 				goto out;
 		}
+		tm->_secure = tm->_secure ?: [NSDate date];
+		tm->_secured = tm->_connected = [NSDate date];
 		[self _cfnSeePeer:in key:key];
 		CFTypeRef trust = own ? [c.link copyTrust:host] : CFReadStreamCopyProperty(in, kCFStreamPropertySSLPeerTrust);
 		if (!trust) {
@@ -1238,6 +1256,9 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 			c.connected = YES;
 			@synchronized (_session) { _session->_two[pool] = open; }
 			nothing = NO;	/* HTTP/2 has its own rules for sending again */
+			tm->_protocol = @"h2";
+			tm->_requestStart = tm->_requestEnd = [NSDate date];
+			[tm _cfnSocket:in];
 			error = [self _cfnTwo:open reused:NO request:q body:body response:response data:result wire:wire];
 			goto out;
 		}
@@ -1245,12 +1266,31 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 send:
 	{
 		NSData *head = [self _cfnHead:q body:body proxy:absolute];
+		if (!tm->_connected && !reused) {
+			while (CFWriteStreamGetStatus(c.link->out) == kCFStreamStatusOpening && !(error = [self _cfnWait:&c]))
+				;
+			if (error)
+				goto out;
+			if (CFWriteStreamGetStatus(c.link->out) != kCFStreamStatusError)
+				tm->_connected = [NSDate date];
+		}
+		tm->_requestStart = [NSDate date];
 		if ((error = [self _cfnSend:&c bytes:head.bytes length:head.length]))
 			goto out;
 		if (body.length && (error = [self _cfnSend:&c bytes:body.bytes length:body.length]))
 			goto out;
 		_sent = body.length;
 		[self _cfnSeePeer:c.link->in key:key];	/* the request is out: the socket is connected */
+		tm->_requestEnd = [NSDate date];
+		tm->_protocol = @"http/1.1";
+		tm->_requestHeader = head.length;
+		tm->_requestBody = tm->_requestRaw = body.length;
+		[tm _cfnSocket:c.link->in];
+		uint16_t version, cipher;
+		if (tls && [c.link tlsVersion:&version cipher:&cipher]) {
+			tm->_tlsVersion = @(version);
+			tm->_tlsCipher = @(cipher);
+		}
 
 		NSMutableData *in = [NSMutableData data];
 		BOOL end = NO;
@@ -1267,10 +1307,12 @@ send:
 				if ((error = [self _cfnReceive:&c into:in end:&end]))
 					goto out;
 				if (in.length)
-					nothing = NO;
+					nothing = NO, tm->_responseStart = tm->_responseStart ?: [NSDate date];
 				continue;
 			}
 			nothing = NO;
+			tm->_responseStart = tm->_responseStart ?: [NSDate date];
+			tm->_responseHeader += NSMaxRange(r);
 			BOOL old = in.length >= 8 && !memcmp(in.bytes, "HTTP/1.0", 8);
 			headers = [NSMutableDictionary dictionary];
 			[_offered removeAllObjects];
@@ -1377,6 +1419,8 @@ send:
 		error = [self _cfnAnswer:url status:status headers:headers body:raw response:response data:result wire:wire];
 	}
 out:
+	if (error && !c.connected && !reused)	/* no connection: only the start is told */
+		_transaction->_lookup = _transaction->_connect = _transaction->_secure = _transaction->_connected = _transaction->_requestStart = _transaction->_requestEnd = nil;
 	/* closed without an answer: a request that may be repeated is, on another connection, twice at most; one that may not is, only if it was never taken */
 	if (nothing && !_cancelled && (reused || c.connected) && (error == NSURLErrorNetworkConnectionLost || (reused && error == NSURLErrorCannotConnectToHost))
 			&& ([q.HTTPMethod isEqual:@"GET"] || [q.HTTPMethod isEqual:@"HEAD"]) && ++_lost < 3)
@@ -1726,6 +1770,33 @@ static BOOL storable(NSHTTPURLResponse *r)
 /* ---- protocol classes ---- */
 
 /* the class that loads the request; _NSURLHTTPProtocol: the exchange below.  HTTP needs not be in the list. */
+/* the transaction of a look into the cache */
+- (void)_cfnLookedUp:(NSURLRequest *)q answer:(NSURLResponse *)response
+{
+	NSURLSessionTaskTransactionMetrics *t = [self _cfnBegin:q];
+	t->_fetchType = NSURLSessionTaskMetricsResourceFetchTypeLocalCache;
+	t->_response = response;
+	t->_requestStart = t->_requestEnd = t->_responseStart = t->_responseEnd = [NSDate date];
+}
+
+- (NSURLSessionTaskTransactionMetrics *)_cfnBegin:(NSURLRequest *)q
+{
+	NSURLSessionTaskTransactionMetrics *t = [NSURLSessionTaskTransactionMetrics new];
+	t->_request = [q copy];
+	t->_fetch = [NSDate date];
+	t->_fetchType = NSURLSessionTaskMetricsResourceFetchTypeNetworkLoad;
+	[_transactions addObject:t];
+	_transaction = t;
+	return t;
+}
+
+/* on the delegate queue, before the task's completion */
+- (void)_cfnMeasured:(id)delegate session:(NSURLSession *)session
+{
+	if ([delegate respondsToSelector:@selector(URLSession:task:didFinishCollectingMetrics:)])
+		[delegate URLSession:session task:self didFinishCollectingMetrics:CFNTaskMetrics(_transactions, _began, _redirects)];
+}
+
 /* the opening handshake is over: talk until the connection ends, then complete the task */
 - (void)_cfnSocket:(NSHTTPURLResponse *)response code:(NSInteger)code
 {
@@ -1756,6 +1827,7 @@ static BOOL storable(NSHTTPURLResponse *r)
 	[self _cfnOnQueue:^{
 		self->_error = error;
 		self->_state = NSURLSessionTaskStateCompleted;
+		[self _cfnMeasured:delegate session:session];
 		if ([delegate respondsToSelector:@selector(URLSession:task:didCompleteWithError:)])
 			[delegate URLSession:session task:self didCompleteWithError:error];
 	}];
@@ -1890,6 +1962,12 @@ static BOOL storable(NSHTTPURLResponse *r)
 		[self _cfnContinue:q];
 	CFNTrying *trying = [CFNTrying new], *proxyTrying = [CFNTrying new];
 	trying->rejected = [NSMutableSet set];
+	_transactions = [NSMutableArray array];
+	_began = [NSDate date];
+	/* an answer from the cache is a transaction of its own; so is one that was there and not used */
+	if (fromCache || (!code && !protocol && !_socket && get && [config->_cache cachedResponseForRequest:q])) {
+		[self _cfnLookedUp:q answer:fromCache ? response : [config->_cache cachedResponseForRequest:q].response];
+	}
 	NSString *givenAuthorization = [q valueForHTTPHeaderField:@"Authorization"];
 	_given = givenAuthorization != nil;
 	BOOL fresh_ = YES;	/* q has not been sent yet */
@@ -1917,7 +1995,14 @@ static BOOL storable(NSHTTPURLResponse *r)
 		if (fresh_)
 			_lost = 0;
 		fresh_ = NO;
+		[self _cfnBegin:q];
 		code = [self _cfnExchange:q body:body response:&response data:&data wire:&wire];
+		_transaction->_response = response;
+		if (response) {
+			_transaction->_responseEnd = [NSDate date];
+			_transaction->_responseBody = wire;
+			_transaction->_responseDecoded = data.length;
+		}
 		if (code == CFN_AGAIN) {
 			code = 0;
 			_streamError = 0;
@@ -1959,6 +2044,7 @@ static BOOL storable(NSHTTPURLResponse *r)
 		NSString *location = protocol ? nil : CFNHeaderValue(response.allHeaderFields, @"Location");
 		if (!moved && !(location && (s == 301 || s == 302 || s == 303 || s == 307 || s == 308)))
 			break;
+		_redirects++;
 		if (hops++ >= 20) {
 			code = NSURLErrorHTTPTooManyRedirects;
 			break;
@@ -2007,6 +2093,8 @@ static BOOL storable(NSHTTPURLResponse *r)
 		trying->rejected = [NSMutableSet set];
 		_authorization = nil;
 		fresh_ = YES;
+		if (!protocol && [q.HTTPMethod isEqual:@"GET"] && [config->_cache cachedResponseForRequest:q])
+			[self _cfnLookedUp:q answer:[config->_cache cachedResponseForRequest:q].response];
 	}
 	if (_socket) {
 		[self _cfnSocket:response code:code];
@@ -2047,6 +2135,12 @@ static BOOL storable(NSHTTPURLResponse *r)
 			else if (!protocol && storable(response))
 				[config->_cache storeCachedResponse:c forRequest:q];
 		}
+		/* an answer that says nothing about keeping it is kept in memory all the same, also a POST's and a 404: macOS does */
+		NSString *control = CFNHeaderValue([response respondsToSelector:@selector(allHeaderFields)] ? response.allHeaderFields : nil, @"Cache-Control");
+		if (!fromCache && !protocol && _kind != KIND_DOWNLOAD && (response.statusCode == 200 || response.statusCode == 404) && !storable(response) && data.length <= config->_cache.memoryCapacity / 20
+				&& ![control.lowercaseString containsString:@"no-store"])
+			[config->_cache storeCachedResponse:[[NSCachedURLResponse alloc] initWithResponse:response data:data ?: [NSData data] userInfo:nil
+				storagePolicy:NSURLCacheStorageAllowedInMemoryOnly] forRequest:q];
 	}
 
 	NSURL *file = nil;
@@ -2126,6 +2220,7 @@ static BOOL storable(NSHTTPURLResponse *r)
 	[self _cfnOnQueue:^{
 		self->_error = error;
 		self->_state = NSURLSessionTaskStateCompleted;
+		[self _cfnMeasured:delegate session:session];
 		if (handler) {
 			if (self->_kind == KIND_DOWNLOAD)
 				((DownloadHandler)handler)(error ? nil : file, error ? nil : response, error);

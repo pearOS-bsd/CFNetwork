@@ -32,3 +32,8 @@ extern BOOL CFNTLSAvailable(void);
 - (SecTrustRef)copyTrust:(NSString *)host CF_RETURNS_RETAINED;
 - (BOOL)speaksH2;
 @end
+
+@interface CFNLink (CFNMetrics)
+/* the version and cipher suite agreed, by this class or by the streams; NO without TLS */
+- (BOOL)tlsVersion:(uint16_t *)version cipher:(uint16_t *)cipher;
+@end

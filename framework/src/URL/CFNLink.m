@@ -1,4 +1,6 @@
 #import "CFNLink.h"
+#import <Security/SecureTransport.h>
+extern const CFStringRef kCFStreamPropertySSLContext;
 #import "URLInternal.h"
 #import <CFNetwork/CFNetwork.h>
 #import <Security/SecureTransport.h>
@@ -20,6 +22,7 @@ typedef struct x509_st X509;
 	X(void, SSL_set_bio, (SSL *, BIO *, BIO *)) X(void, SSL_set_connect_state, (SSL *)) X(int, SSL_do_handshake, (SSL *)) X(int, SSL_read, (SSL *, void *, int)) \
 	X(int, SSL_write, (SSL *, const void *, int)) X(int, SSL_get_error, (const SSL *, int)) X(long, SSL_ctrl, (SSL *, int, long, void *)) \
 	X(int, SSL_set_alpn_protos, (SSL *, const unsigned char *, unsigned int)) X(void, SSL_get0_alpn_selected, (const SSL *, const unsigned char **, unsigned int *)) \
+	X(int, SSL_version, (const SSL *)) X(const void *, SSL_get_current_cipher, (const SSL *)) X(uint16_t, SSL_CIPHER_get_value, (const void *)) \
 	X(void *, SSL_get_peer_cert_chain, (const SSL *)) X(void, SSL_CTX_set_client_cert_cb, (SSL_CTX *, int (*)(SSL *, X509 **, void **))) \
 	X(int, SSL_set_min_proto_version, (SSL *, uint16_t)) X(int, SSL_set_max_proto_version, (SSL *, uint16_t)) X(int, sk_num, (const void *)) \
 	X(void *, sk_value, (const void *, int)) X(int, i2d_X509, (X509 *, unsigned char **)) X(BIO *, BIO_new, (const void *)) X(const void *, BIO_s_mem, (void)) \
@@ -333,6 +336,27 @@ BOOL CFNTLSAvailable(void)
 	SecTrustCreateWithCertificates((__bridge CFArrayRef)certificates, policy, &trust);
 	CFRelease(policy);
 	return trust;
+}
+- (BOOL)tlsVersion:(uint16_t *)version cipher:(uint16_t *)cipher
+{
+	if (_ssl) {
+		const void *suite = p_SSL_get_current_cipher(_ssl);
+		if (!suite)
+			return NO;
+		*version = (uint16_t)p_SSL_version(_ssl);
+		*cipher = p_SSL_CIPHER_get_value(suite);
+		return YES;
+	}
+	SSLContextRef context = (SSLContextRef)CFReadStreamCopyProperty(in, kCFStreamPropertySSLContext);
+	if (!context)
+		return NO;
+	SSLProtocol protocol = 0;
+	SSLCipherSuite suite = 0;
+	BOOL there = !SSLGetNegotiatedProtocolVersion(context, &protocol) && !SSLGetNegotiatedCipher(context, &suite) && suite;
+	CFRelease(context);
+	*version = (uint16_t)(0x0301 + (protocol == kTLSProtocol11) + 2 * (protocol == kTLSProtocol12));
+	*cipher = (uint16_t)suite;
+	return there;
 }
 - (BOOL)speaksH2
 {

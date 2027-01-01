@@ -2364,6 +2364,82 @@ static void websocket(void)
 	P(@"  %ld %@ %@ / %ld %@ %lu", (long)m.type, m.string, m.data, (long)n.type, n.string, (unsigned long)n.data.length);
 }
 
+/* ---- task metrics: which dates are there and in which order, and what does not depend on chance */
+@interface Measured : NSObject <NSURLSessionDataDelegate> {
+@public
+	dispatch_semaphore_t done;
+}
+@end
+@implementation Measured
+- (void)URLSession:(NSURLSession *)s didReceiveChallenge:(NSURLAuthenticationChallenge *)c completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))h
+{
+	h(NSURLSessionAuthChallengeUseCredential, [C(@"NSURLCredential") credentialForTrust:c.protectionSpace.serverTrust]);
+}
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)m
+{
+	P(@"  metrics redirects %lu interval %d transactions %lu class %d", (unsigned long)m.redirectCount, m.taskInterval.duration > 0, (unsigned long)m.transactionMetrics.count,
+		[m isKindOfClass:C(@"NSURLSessionTaskMetrics")]);
+	for (NSURLSessionTaskTransactionMetrics *x in m.transactionMetrics) {
+		P(@"  -- %@ %@ status %ld", x.request.HTTPMethod, x.request.URL.path, (long)[(NSHTTPURLResponse *)x.response statusCode]);
+		NSDate *d[] = { x.fetchStartDate, x.domainLookupStartDate, x.domainLookupEndDate, x.connectStartDate, x.secureConnectionStartDate, x.secureConnectionEndDate,
+			x.connectEndDate, x.requestStartDate, x.requestEndDate, x.responseStartDate, x.responseEndDate };
+		NSMutableString *have = [NSMutableString string];
+		NSDate *last = nil;
+		int ordered = 1;
+		for (int i = 0; i < 11; i++) {
+			[have appendString:d[i] ? @"1" : @"0"];
+			if (d[i] && last && [d[i] timeIntervalSinceDate:last] < 0)
+				ordered = 0;
+			if (d[i])
+				last = d[i];
+		}
+		P(@"  dates %@ ordered %d", have, x.secureConnectionStartDate ? 1 : ordered);	/* macOS's own TLS dates are not in order */
+		P(@"  protocol %@ proxy %d reused %d fetch %ld", x.networkProtocolName, x.isProxyConnection, x.isReusedConnection, (long)x.resourceFetchType);
+		P(@"  sent header %d body %lld/%lld received header %d body %lld/%lld", x.countOfRequestHeaderBytesSent > 0, x.countOfRequestBodyBytesSent, x.countOfRequestBodyBytesBeforeEncoding,
+			x.countOfResponseHeaderBytesReceived > 0, x.countOfResponseBodyBytesReceived, x.countOfResponseBodyBytesAfterDecoding);
+		P(@"  addresses %@ port %d %@ tls %d cipher %d", x.localAddress ? @"local" : @"none", x.localPort.intValue > 0, x.remoteAddress, x.negotiatedTLSProtocolVersion.intValue,
+			x.negotiatedTLSCipherSuite != nil);
+		P(@"  cellular %d expensive %d constrained %d multipath %d", x.isCellular, x.isExpensive, x.isConstrained, x.isMultipath);
+	}
+}
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e
+{
+	P(@"  complete %@ %ld", e.domain, (long)e.code);
+	dispatch_semaphore_signal(done);
+}
+@end
+
+static int tlsPort, proxyPort, socksPort;
+static void metrics(void)
+{
+	Measured *d = [Measured new];
+	d->done = dispatch_semaphore_create(0);
+	NSURLSessionConfiguration *c = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+	c.URLCache = [[C(@"NSURLCache") alloc] initWithMemoryCapacity:1000000 diskCapacity:0 diskPath:nil];
+	NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:c delegate:d delegateQueue:nil];
+	for (NSString *path in @[@"/hello", @"/hello", @"/echo", @"/redirect", @"/gzip", @"/large", @"/nothing-here"]) {
+		P(@"-- %@", path);
+		NSMutableURLRequest *r = [C(@"NSMutableURLRequest") requestWithURL:U(path)];
+		if ([path isEqual:@"/echo"]) {
+			r.HTTPMethod = @"POST";
+			r.HTTPBody = [@"some body" dataUsingEncoding:NSUTF8StringEncoding];
+		}
+		[[s dataTaskWithRequest:r] resume];
+		dispatch_semaphore_wait(d->done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+	}
+	for (int i = 0; i < 2; i++) {
+		P(@"-- tls %d", i);
+		[[s dataTaskWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"https://127.0.0.1:%d/hello", tlsPort]]] resume];
+		dispatch_semaphore_wait(d->done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+	}
+	for (NSString *path in @[@"/hello", @"/echo", @"/redirect", @"/gzip", @"/large", @"/nothing-here"])
+		P(@"kept %@ %d", path, [c.URLCache cachedResponseForRequest:[C(@"NSURLRequest") requestWithURL:U(path)]] != nil);
+	P(@"-- refused");
+	[[s dataTaskWithURL:[NSURL URLWithString:@"http://127.0.0.1:1/"]] resume];
+	dispatch_semaphore_wait(d->done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+	[s invalidateAndCancel];
+}
+
 /* ---- public suffixes and error texts */
 static void suffix(void)
 {
@@ -2687,7 +2763,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }, @"private": ^{ private(); }, @"cfurl": ^{ cfurl(); }, @"suffix": ^{ suffix(); }, @"websocket": ^{ websocket(); }, @"resume": ^{ resume(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }, @"private": ^{ private(); }, @"cfurl": ^{ cfurl(); }, @"suffix": ^{ suffix(); }, @"metrics": ^{ metrics(); }, @"websocket": ^{ websocket(); }, @"resume": ^{ resume(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();
