@@ -247,6 +247,10 @@ extern const CFStringRef _kCFStreamPropertySSLClientCertificateState;
 @implementation CFNTrying
 @end
 
+@protocol CFNResumes
+- (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)t didResumeAtOffset:(int64_t)offset expectedTotalBytes:(int64_t)total;
+@end
+
 @interface NSURLSession (CFNTasks)
 - (void)_cfnDone:(NSURLSessionTask *)t;
 @end
@@ -259,6 +263,8 @@ static void streamsTo(NSString *host, UInt32 port, CFReadStreamRef *in, CFWriteS
 	CFRelease(h);
 }
 
+NSString *const NSURLSessionDownloadTaskResumeData = @"NSURLSessionDownloadTaskResumeData";
+
 /* ---- resume data: a keyed archive of a dictionary, the file of what has come in the temporary directory ---- */
 
 static NSString *const resumeURL = @"NSURLSessionDownloadURL", *const resumeBytes = @"NSURLSessionResumeBytesReceived",
@@ -268,32 +274,41 @@ static NSString *const resumeURL = @"NSURLSessionDownloadURL", *const resumeByte
 	*const resumeDate = @"NSURLSessionResumeServerDownloadDate",
 	*const resumeRoot = @"NSKeyedArchiveRootObjectKey";	/* the text, not the value of the constant of that name */
 
+/* the keyed archiver calls that pearOS's Foundation also has */
 static NSData *archived(id object)
 {
-	NSKeyedArchiver *a = [[NSKeyedArchiver alloc] initRequiringSecureCoding:YES];
+	NSMutableData *data = [NSMutableData data];
+	NSKeyedArchiver *a = [[NSKeyedArchiver alloc] initForWritingWithMutableData:data];
+	[a setOutputFormat:NSPropertyListBinaryFormat_v1_0];
 	[a encodeObject:object forKey:resumeRoot];
-	return a.encodedData;
+	[a finishEncoding];
+	return data;
 }
 
-static id unarchived(NSData *data, NSSet *classes)
+static id unarchived(NSData *data)
 {
 	if (![data isKindOfClass:[NSData class]])
 		return nil;
-	NSKeyedUnarchiver *u = [[NSKeyedUnarchiver alloc] initForReadingFromData:data error:NULL];
-	id object = [u decodeObjectOfClasses:classes forKey:resumeRoot];
-	[u finishDecoding];
-	return object;
+	@try {
+		NSKeyedUnarchiver *u = [[NSKeyedUnarchiver alloc] initForReadingWithData:data];
+		id object = [u decodeObjectForKey:resumeRoot];
+		[u finishDecoding];
+		return object;
+	} @catch (NSException *e) {
+		return nil;
+	}
 }
 
 static NSDictionary *resumeInfo(NSData *data)
 {
-	NSDictionary *d = unarchived(data, [NSSet setWithObjects:[NSDictionary class], [NSString class], [NSNumber class], [NSData class], nil]);
+	NSDictionary *d = unarchived(data);
 	return [d isKindOfClass:[NSDictionary class]] ? d : nil;
 }
 
 static NSURLRequest *resumeRequest(NSDictionary *d, NSString *key)
 {
-	return unarchived(d[key], [NSSet setWithObjects:[NSURLRequest class], [NSMutableURLRequest class], nil]);
+	NSURLRequest *q = unarchived(d[key]);
+	return [q isKindOfClass:[NSURLRequest class]] ? q : nil;
 }
 
 NSURLRequest *_CFN_requestFromResumeData(NSData *data)
@@ -379,7 +394,7 @@ NSData *_CFN_createNewResumeDataWithExtractor(NSData *data, NSString *name)
 	if (![all writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:name] atomically:NO])
 		return nil;
 	NSMutableDictionary *d = [@{resumeURL: _original.URL.absoluteString, resumeBytes: @((long long)all.length), resumeCurrent: archived(_current),
-		resumeOriginal: archived(_original), resumeAnswer: [NSKeyedArchiver archivedDataWithRootObject:r requiringSecureCoding:YES error:NULL],
+		resumeOriginal: archived(_original), resumeAnswer: [NSKeyedArchiver archivedDataWithRootObject:r],
 		resumeFile: name, resumeVersion: @6} mutableCopy];
 	d[resumeTag] = tag;
 	d[resumeDate] = date;
@@ -416,7 +431,7 @@ NSData *_CFN_createNewResumeDataWithExtractor(NSData *data, NSString *name)
 	id delegate = session->_delegate;
 	if (!_handler && [delegate respondsToSelector:@selector(URLSession:downloadTask:didResumeAtOffset:expectedTotalBytes:)]) {
 		int64_t offset = _offset, total = r.expectedContentLength < 0 ? -1 : _offset + r.expectedContentLength;
-		[self _cfnOnQueue:^{ [delegate URLSession:session downloadTask:(NSURLSessionDownloadTask *)self didResumeAtOffset:offset expectedTotalBytes:total]; }];
+		[self _cfnOnQueue:^{ [(id<CFNResumes>)delegate URLSession:session downloadTask:(NSURLSessionDownloadTask *)self didResumeAtOffset:offset expectedTotalBytes:total]; }];
 	}
 }
 
