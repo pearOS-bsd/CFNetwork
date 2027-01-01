@@ -33,6 +33,18 @@ extern NSString *const NSLocalizedRecoverySuggestionErrorKey, *const NSURLErrorF
 + (instancetype)componentsWithURL:(NSURL *)url resolvingAgainstBaseURL:(BOOL)resolve;
 - (NSString *)percentEncodedPath;
 - (NSString *)percentEncodedQuery;
+@property (copy) NSString *scheme;
+@property (readonly) NSURL *URL;
+@end
+
+@interface NSDateInterval : NSObject
+- (instancetype)initWithStartDate:(NSDate *)start endDate:(NSDate *)end;
+@property (readonly) NSTimeInterval duration;
+@end
+
+@interface NSMutableURLRequest (CFNSetters)
+- (void)setAllHTTPHeaderFields:(NSDictionary *)fields;
+- (void)setHTTPBodyStream:(NSInputStream *)stream;
 @end
 
 #ifndef NSUUID_DECLARED

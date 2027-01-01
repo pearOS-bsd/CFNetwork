@@ -109,6 +109,7 @@ extern const float NSURLSessionTaskPriorityDefault, NSURLSessionTaskPriorityLow,
 - (NSArray *)cookiesForURL:(NSURL *)url;
 - (void)setCookies:(NSArray *)cookies forURL:(NSURL *)url mainDocumentURL:(NSURL *)main;
 - (NSHTTPCookieAcceptPolicy)cookieAcceptPolicy;
+- (void)setCookieAcceptPolicy:(NSHTTPCookieAcceptPolicy)policy;
 @end
 
 @interface NSCachedURLResponse : NSObject
@@ -122,6 +123,8 @@ extern const float NSURLSessionTaskPriorityDefault, NSURLSessionTaskPriorityLow,
 
 @interface NSURLCache : NSObject
 + (NSURLCache *)sharedURLCache;
+@property NSUInteger memoryCapacity, diskCapacity;
+- (void)removeAllCachedResponses;
 - (instancetype)initWithMemoryCapacity:(NSUInteger)memory diskCapacity:(NSUInteger)disk diskPath:(NSString *)path;
 - (NSCachedURLResponse *)cachedResponseForRequest:(NSURLRequest *)request;
 - (void)storeCachedResponse:(NSCachedURLResponse *)cached forRequest:(NSURLRequest *)request;
@@ -214,6 +217,7 @@ extern NSString *const NSURLCredentialStorageChangedNotification;
 - (NSError *)error;
 @end
 
+@class NSURLSessionTaskMetrics, NSDateInterval;
 @protocol NSURLSessionDelegate <NSObject>
 @optional
 - (void)URLSession:(NSURLSession *)session didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))handler;

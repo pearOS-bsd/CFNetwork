@@ -3,6 +3,7 @@
  * framework/test/urltest.m, section "websocket".  One thread does all reading and writing: the link is not safe for two.
  */
 #import "CFNSocket.h"
+#import "URLInternal.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <stdlib.h>
 #include <unistd.h>
