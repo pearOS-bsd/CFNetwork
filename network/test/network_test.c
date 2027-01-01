@@ -80,19 +80,24 @@ int main(void) {
 	nw_parameters_set_resolve_ptr(ptr, true);
 	resolve("ptr of 127.0.0.1", address, ptr);
 
-	nw_nat64_prefix_t prefix = { .length = 12 };
-	struct in_addr four;
-	struct in6_addr six;
-	char text[INET6_ADDRSTRLEN];
-	inet_pton(AF_INET6, "64:ff9b::", &prefix.data);
-	inet_pton(AF_INET, "192.0.2.33", &four);
-	for (int length = 12; length >= 4; length--) {
-		if (length > 8 && length < 12) continue;
-		prefix.length = length;
-		inet_pton(AF_INET6, length == 12 ? "64:ff9b::" : "2001:db8:122:344::", &prefix.data);
-		int ok = nw_nat64_synthesize_v6(&prefix, &four, &six);
-		printf("nat64 /%d: %d %s\n", length * 8, ok, ok ? inet_ntop(AF_INET6, &six, text, sizeof(text)) : "-");
-	}
+	static const char *const addresses[] = { "192.0.2.33", "8.8.8.8", "10.1.2.3", "172.20.0.1", "192.168.1.1", "100.64.0.1", "127.0.0.1", "169.254.1.1",
+	                                         "192.0.0.1", "192.88.99.1", "224.0.0.1", "255.255.255.255", "0.1.2.3", "198.51.100.1" };
+	static const uint32_t lengths[] = { 12, 8, 7, 6, 5, 4, 3, 9 };
+	for (size_t l = 0; l < sizeof(lengths) / sizeof(*lengths); l++)
+		for (size_t a = 0; a < sizeof(addresses) / sizeof(*addresses); a++) {
+			for (int well_known = 0; well_known < 2; well_known++) {
+				nw_nat64_prefix_t prefix = { .length = lengths[l] };
+				struct in_addr four;
+				struct in6_addr from, six;
+				char text[INET6_ADDRSTRLEN];
+				if ((a > 2 && lengths[l] != 12) || (well_known && lengths[l] != 12)) continue;
+				inet_pton(AF_INET6, well_known ? "64:ff9b::" : "2001:db8:122:344::", &from);
+				memcpy(prefix.data, &from, sizeof(prefix.data));
+				inet_pton(AF_INET, addresses[a], &four);
+				int ok = nw_nat64_synthesize_v6(&prefix, &four, &six);
+				printf("nat64 /%u %s%s: %d %s\n", lengths[l] * 8, addresses[a], well_known ? " well-known" : "", ok, ok ? inet_ntop(AF_INET6, &six, text, sizeof(text)) : "-");
+			}
+		}
 	nw_release(copy);
 	nw_release(lo);
 	nw_release(address);
