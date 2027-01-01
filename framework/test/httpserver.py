@@ -124,12 +124,113 @@ class H(BaseHTTPRequestHandler):
         else:
             self.send(200, name.encode(), text)
 
+    wslog = []
+
+    def frame(self, op, data, fin=True):
+        n = len(data)
+        head = bytes([(0x80 if fin else 0) | op])
+        if n < 126:
+            head += bytes([n])
+        elif n < 65536:
+            head += bytes([126]) + n.to_bytes(2, "big")
+        else:
+            head += bytes([127]) + n.to_bytes(8, "big")
+        self.wfile.write(head + data)
+        self.wfile.flush()
+
+    def websocket(self, p):
+        """RFC 6455: echoes; some texts are orders.  /wslog tells what came."""
+        self.close_connection = True
+        names = sorted(k.lower() for k in self.headers.keys())
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        H.wslog.append("request %s %s" % (p, " ".join("%s=%s" % (n, self.headers[n] if n in ("upgrade", "connection", "sec-websocket-version",
+            "sec-websocket-protocol", "sec-websocket-extensions", "x-test", "accept", "accept-encoding", "cookie", "origin") else "*") for n in names)))
+        if p == "/ws401":
+            self.send(401, b"no", [("WWW-Authenticate", 'Basic realm="ws"')])
+            return
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        if p == "/wsbad":
+            accept = "AAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        self.send_response_only(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        offered = self.headers.get("Sec-WebSocket-Protocol")
+        if offered and p != "/wsnoproto":
+            self.send_header("Sec-WebSocket-Protocol", offered.split(",")[-1].strip())
+        deflate = p.startswith("/wsdeflate")
+        if deflate:
+            self.send_header("Sec-WebSocket-Extensions", "permessage-deflate")
+        self.end_headers()
+        self.wfile.flush()
+        unpack, pack = zlib.decompressobj(-15), zlib.compressobj(6, zlib.DEFLATED, -15)
+        while True:
+            head = self.rfile.read(2)
+            if len(head) < 2:
+                H.wslog.append("eof")
+                return
+            op, n, masked = head[0] & 15, head[1] & 127, head[1] & 128
+            if n == 126:
+                n = int.from_bytes(self.rfile.read(2), "big")
+            elif n == 127:
+                n = int.from_bytes(self.rfile.read(8), "big")
+            mask = self.rfile.read(4) if masked else b"\0\0\0\0"
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(n)))
+            H.wslog.append("frame %d fin %d masked %d length %d %s" % (op, head[0] >> 7, bool(masked), n, data[:40].hex() if op >= 8 else ""))
+            if op == 8:
+                try:
+                    self.frame(8, data)
+                except OSError:
+                    pass
+                return
+            if op == 9:
+                self.frame(10, data)
+            if op not in (1, 2):
+                continue
+            if deflate:
+                H.wslog.append("packed %d" % bool(head[0] & 0x40))
+                if head[0] & 0x40:
+                    data = unpack.decompress(data + b"\0\0\xff\xff")
+                out = pack.compress(data) + pack.flush(zlib.Z_SYNC_FLUSH)
+                out = out[:-4]
+                n = len(out)
+                self.wfile.write(bytes([0xc0 | op]) + (bytes([n]) if n < 126 else bytes([126]) + n.to_bytes(2, "big")) + out)
+                self.wfile.flush()
+                continue
+            if data == b"frag":
+                self.frame(1, b"one ", False)
+                self.frame(9, b"mid")
+                self.frame(0, b"two ", False)
+                self.frame(0, b"three")
+            elif data == b"ping":
+                self.frame(9, b"are you there")
+                self.frame(1, b"pinged")
+            elif data.startswith(b"close:"):
+                code, reason = data[6:].split(b":", 1)
+                self.frame(8, int(code).to_bytes(2, "big") + reason if int(code) else b"")
+                self.rfile.read(1)
+                return
+            elif data == b"drop":
+                return
+            elif data.startswith(b"big:"):
+                self.frame(2, b"x" * int(data[4:]))
+            elif data == b"badtext":
+                self.frame(1, b"\xff\xfe")
+            else:
+                self.frame(op, data)
+
     def handle_any(self):
         n = int(self.headers.get("Content-Length") or 0)
         data = self.rfile.read(n) if n else b""
         p = self.path
         text = [("Content-Type", "text/plain; charset=utf-8")]
-        if p.startswith("/conn"):
+        if p.startswith("/ws") and p != "/wslog" and self.headers.get("Upgrade"):
+            self.websocket(p)
+        elif p == "/wslog":
+            time.sleep(0.3)
+            seen, H.wslog[:] = "\n".join(H.wslog), []
+            self.send(200, seen.encode(), text)
+        elif p.startswith("/conn"):
             self.connections(p, data, text)
         elif p in CHALLENGES:
             self.auth(p, data)

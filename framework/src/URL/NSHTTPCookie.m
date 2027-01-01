@@ -554,7 +554,7 @@ static NSUInteger find(NSArray *a, NSHTTPCookie *c)
 - (NSArray *)cookiesForURL:(NSURL *)url
 {
 	NSString *host = url.host.lowercaseString, *path = url.path.length ? url.path : @"/";
-	BOOL secure = [url.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame;
+	BOOL secure = [url.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame || [url.scheme caseInsensitiveCompare:@"wss"] == NSOrderedSame;
 	NSMutableArray *a = [NSMutableArray array];
 	if (!host)
 		return a;

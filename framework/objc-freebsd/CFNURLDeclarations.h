@@ -233,11 +233,39 @@ extern NSString *const NSURLCredentialStorageChangedNotification;
 	completionHandler:(void (^)(NSCachedURLResponse *))handler;
 @end
 
+typedef NSInteger NSURLSessionWebSocketMessageType;
+enum { NSURLSessionWebSocketMessageTypeData = 0, NSURLSessionWebSocketMessageTypeString = 1 };
+typedef NSInteger NSURLSessionWebSocketCloseCode;
+@interface NSURLSessionWebSocketMessage : NSObject
+- (instancetype)initWithData:(NSData *)data;
+- (instancetype)initWithString:(NSString *)string;
+@property (readonly) NSURLSessionWebSocketMessageType type;
+@property (readonly) NSData *data;
+@property (readonly) NSString *string;
+@end
+@interface NSURLSessionWebSocketTask : NSURLSessionTask
+- (void)sendMessage:(NSURLSessionWebSocketMessage *)message completionHandler:(void (^)(NSError *))handler;
+- (void)receiveMessageWithCompletionHandler:(void (^)(NSURLSessionWebSocketMessage *, NSError *))handler;
+- (void)sendPingWithPongReceiveHandler:(void (^)(NSError *))handler;
+- (void)cancelWithCloseCode:(NSURLSessionWebSocketCloseCode)code reason:(NSData *)reason;
+@property NSInteger maximumMessageSize;
+@property (readonly) NSURLSessionWebSocketCloseCode closeCode;
+@property (readonly) NSData *closeReason;
+@end
+@protocol NSURLSessionWebSocketDelegate <NSURLSessionDelegate>
+@optional
+- (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)task didOpenWithProtocol:(NSString *)protocol;
+- (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)task didCloseWithCode:(NSURLSessionWebSocketCloseCode)code reason:(NSData *)reason;
+@end
 @protocol NSURLSessionDataDelegate <NSURLSessionDelegate>
 @end
 
 @interface NSURLSession : NSObject
 + (NSURLSession *)sharedSession;
+- (NSURLSessionWebSocketTask *)webSocketTaskWithRequest:(NSURLRequest *)request;
+- (NSURLSessionWebSocketTask *)webSocketTaskWithRequest:(NSURLRequest *)request protocols:(NSArray *)protocols;
+- (NSURLSessionWebSocketTask *)webSocketTaskWithURL:(NSURL *)url;
+- (NSURLSessionWebSocketTask *)webSocketTaskWithURL:(NSURL *)url protocols:(NSArray *)protocols;
 + (NSURLSession *)sessionWithConfiguration:(NSURLSessionConfiguration *)configuration;
 + (NSURLSession *)sessionWithConfiguration:(NSURLSessionConfiguration *)configuration delegate:(id<NSURLSessionDelegate>)delegate delegateQueue:(NSOperationQueue *)queue;
 - (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request;

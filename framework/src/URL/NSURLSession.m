@@ -4,6 +4,7 @@
  * challenges, background sessions, streamed bodies, WebSocket tasks.  Ours, BSD-2-Clause.
  */
 #import "URLInternal.h"
+#import "CFNSocket.h"
 #include <sys/socket.h>
 #import <CFNetwork/CFNetwork.h>
 #import <Security/Security.h>
@@ -166,6 +167,11 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 
 @interface NSURLSessionTask () {
 @public
+	CFNSocket *_socket;		/* a WebSocket task */
+	CFNLink *_socketLink;		/* its connection once the server has switched */
+	NSData *_socketRest;
+	NSString *_socketKey;
+	NSArray *_socketProtocols;
 	NSURLSession *_session;	/* until the task is done */
 	int _kind;
 	NSUInteger _identifier;
@@ -767,6 +773,16 @@ static void pacDone(void *info, CFArrayRef proxies, CFErrorRef error)
 	ifMissing(@"Host", host);
 	ifMissing(@"Accept", @"*/*");
 	ifMissing(@"User-Agent", [NSString stringWithFormat:@"%@ (unknown version) CFNetwork/129.20", CFNProcessName()]);
+	if (_socket) {
+		_socketKey = CFNSocketKey();
+		ifMissing(@"Upgrade", @"websocket");
+		ifMissing(@"Connection", @"Upgrade");
+		ifMissing(@"Sec-WebSocket-Key", _socketKey);
+		ifMissing(@"Sec-WebSocket-Version", @"13");
+		ifMissing(@"Sec-WebSocket-Extensions", @"permessage-deflate");
+		if (_socketProtocols.count)
+			ifMissing(@"Sec-WebSocket-Protocol", [_socketProtocols componentsJoinedByString:@", "]);
+	}
 	ifMissing(@"Accept-Language", [NSLocale.preferredLanguages.firstObject lowercaseString] ?: @"en");
 	ifMissing(@"Accept-Encoding", @"gzip, deflate");
 	ifMissing(@"Connection", @"keep-alive");
@@ -1068,7 +1084,7 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 {
 	NSURL *url = q.URL;
 	NSString *scheme = url.scheme.lowercaseString;
-	BOOL tls = [scheme isEqual:@"https"];
+	BOOL tls = [scheme isEqual:@"https"] || [scheme isEqual:@"wss"];
 	UInt32 port = url.port ? url.port.unsignedIntValue : tls ? 443 : 80;
 	NSDictionary *proxy = [self _cfnProxyFor:url];
 	BOOL socks = [proxy[(__bridge id)kCFProxyTypeKey] isEqual:(__bridge id)kCFProxyTypeSOCKS];
@@ -1087,7 +1103,7 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 	_proxyHost = proxyHost;
 	_proxyPort = proxyPort.integerValue;
 	/* a connection that speaks HTTP/2 serves all the requests to its server */
-	NSString *pool = !tls || !CFNH2Available() ? nil : [NSString stringWithFormat:@"%@:%u %@:%@", host.lowercaseString, (unsigned)port, proxyHost, proxyPort];
+	NSString *pool = !tls || !CFNH2Available() || _socket ? nil : [NSString stringWithFormat:@"%@:%u %@:%@", host.lowercaseString, (unsigned)port, proxyHost, proxyPort];
 	if (pool) {
 		CFNH2 *open;
 		@synchronized (_session) { open = _session->_two[pool]; }
@@ -1148,7 +1164,7 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 		}
 	}
 	if (tls && own) {
-		if (![c.link startTLS:host h2:CFNH2Available() lowest:_session->_configuration->_tlsLowest highest:_session->_configuration->_tlsHighest]) {
+		if (![c.link startTLS:host h2:!_socket && CFNH2Available() lowest:_session->_configuration->_tlsLowest highest:_session->_configuration->_tlsHighest]) {
 			error = NSURLErrorSecureConnectionFailed;
 			goto out;
 		}
@@ -1162,7 +1178,7 @@ static NSArray *twoHeaders(NSData *head, NSURL *url)
 				ssl[(__bridge id)kCFStreamSSLCertificates] = certificates;
 		}
 		CFReadStreamSetProperty(in, kCFStreamPropertySSLSettings, (__bridge CFTypeRef)ssl);
-		SSLContextRef context = CFNH2Available() ? (SSLContextRef)CFReadStreamCopyProperty(in, kCFStreamPropertySSLContext) : NULL;
+		SSLContextRef context = !_socket && CFNH2Available() ? (SSLContextRef)CFReadStreamCopyProperty(in, kCFStreamPropertySSLContext) : NULL;
 		if (context) {
 			SSLSetALPNProtocols(context, (__bridge CFArrayRef)@[@"h2", @"http/1.1"]);
 			CFRelease(context);
@@ -1262,6 +1278,19 @@ send:
 			[in replaceBytesInRange:NSMakeRange(0, NSMaxRange(r)) withBytes:NULL length:0];
 			if (status < 0) {
 				error = NSURLErrorBadServerResponse;
+				goto out;
+			}
+			/* the server switches to the WebSocket protocol: the connection is the task's own from here */
+			if (status == 101 && _socket) {
+				if (![CFNHeaderValue(headers, @"Sec-WebSocket-Accept") isEqual:CFNSocketAccept(_socketKey)]) {
+					error = NSURLErrorBadServerResponse;
+					goto out;
+				}
+				*response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:101 HTTPVersion:@"HTTP/1.1" headerFields:headers];
+				*result = [NSData data];
+				_socketLink = c.link;
+				_socketRest = [in copy];
+				c.link = nil;
 				goto out;
 			}
 			if (status >= 200) {	/* 100 Continue and the like are not the answer */
@@ -1697,6 +1726,44 @@ static BOOL storable(NSHTTPURLResponse *r)
 /* ---- protocol classes ---- */
 
 /* the class that loads the request; _NSURLHTTPProtocol: the exchange below.  HTTP needs not be in the list. */
+/* the opening handshake is over: talk until the connection ends, then complete the task */
+- (void)_cfnSocket:(NSHTTPURLResponse *)response code:(NSInteger)code
+{
+	NSURLSession *session = _session;
+	id delegate = session->_delegate;
+	NSError *error = nil;
+	if (!code && (!_socketLink || _cancelled))
+		code = _cancelled ? NSURLErrorCancelled : NSURLErrorBadServerResponse;
+	_response = response;
+	if (code)
+		error = [self _cfnError:code];
+	else {
+		CFNSetPeerAddress(response, _peer);
+		NSString *protocol = CFNHeaderValue(response.allHeaderFields, @"Sec-WebSocket-Protocol");
+		if ([delegate respondsToSelector:@selector(URLSession:webSocketTask:didOpenWithProtocol:)])
+			[self _cfnOnQueue:^{ [delegate URLSession:session webSocketTask:(NSURLSessionWebSocketTask *)self didOpenWithProtocol:protocol]; }];
+		NSURLSessionTask *task = self;
+		error = [_socket run:_socketLink rest:_socketRest extensions:CFNHeaderValue(response.allHeaderFields, @"Sec-WebSocket-Extensions")
+			cancelled:^BOOL { return task->_cancelled != 0; }];
+		if (error && [error.domain isEqual:NSURLErrorDomain])
+			error = [self _cfnError:error.code];
+		_socketLink = nil;
+		_socketRest = nil;
+	}
+	/* a closed connection has told its waiting handlers already */
+	if (error)
+		[_socket end:error];
+	[self _cfnOnQueue:^{
+		self->_error = error;
+		self->_state = NSURLSessionTaskStateCompleted;
+		if ([delegate respondsToSelector:@selector(URLSession:task:didCompleteWithError:)])
+			[delegate URLSession:session task:self didCompleteWithError:error];
+	}];
+	_handler = nil;
+	_session = nil;
+	[session _cfnDone:self];
+}
+
 - (Class)_cfnProtocolFor:(NSURLRequest *)q
 {
 	NSArray *classes = _session->_configuration->_protocols ?: @[];
@@ -1791,6 +1858,8 @@ static BOOL storable(NSHTTPURLResponse *r)
 
 	if (_cancelled)
 		code = NSURLErrorCancelled;
+	else if (_socket)
+		;	/* ws and wss are spoken here */
 	else if (!(protocol = [self _cfnProtocolFor:q]))
 		code = NSURLErrorUnsupportedURL;
 	else if (protocol == [_NSURLHTTPProtocol class]) {
@@ -1805,7 +1874,7 @@ static BOOL storable(NSHTTPURLResponse *r)
 
 	NSURLRequestCachePolicy policy = q.cachePolicy ?: config->_cachePolicy;
 	BOOL get = [q.HTTPMethod isEqual:@"GET"];
-	if (!code && !protocol && get && policy != NSURLRequestReloadIgnoringLocalCacheData && policy != NSURLRequestReloadIgnoringLocalAndRemoteCacheData) {
+	if (!code && !protocol && !_socket && get && policy != NSURLRequestReloadIgnoringLocalCacheData && policy != NSURLRequestReloadIgnoringLocalAndRemoteCacheData) {
 		NSCachedURLResponse *hit = [config->_cache cachedResponseForRequest:q];
 		if (hit && (policy == NSURLRequestReturnCacheDataElseLoad || policy == NSURLRequestReturnCacheDataDontLoad || fresh(hit))) {
 			response = (NSHTTPURLResponse *)hit.response;
@@ -1938,6 +2007,10 @@ static BOOL storable(NSHTTPURLResponse *r)
 		trying->rejected = [NSMutableSet set];
 		_authorization = nil;
 		fresh_ = YES;
+	}
+	if (_socket) {
+		[self _cfnSocket:response code:code];
+		return;
 	}
 	if (!code && _cancelled)
 		code = NSURLErrorCancelled;
@@ -2072,6 +2145,60 @@ static BOOL storable(NSHTTPURLResponse *r)
 
 @implementation NSURLSessionDataTask
 @end
+
+@implementation NSURLSessionWebSocketMessage {
+	NSURLSessionWebSocketMessageType _type;
+	NSData *_data;
+	NSString *_string;
+}
+- (instancetype)initWithData:(NSData *)data
+{
+	if ((self = [super init])) {
+		_type = NSURLSessionWebSocketMessageTypeData;
+		_data = [data copy];
+	}
+	return self;
+}
+- (instancetype)initWithString:(NSString *)string
+{
+	if ((self = [super init])) {
+		_type = NSURLSessionWebSocketMessageTypeString;
+		_string = [string copy];
+	}
+	return self;
+}
+- (NSURLSessionWebSocketMessageType)type { return _type; }
+- (NSData *)data { return _data; }
+- (NSString *)string { return _string; }
+@end
+
+@implementation NSURLSessionWebSocketTask
+- (void)sendMessage:(NSURLSessionWebSocketMessage *)m completionHandler:(void (^)(NSError *))h
+{
+	[_socket send:m.type == NSURLSessionWebSocketMessageTypeString ? (id)m.string : (id)m.data handler:h];
+}
+- (void)receiveMessageWithCompletionHandler:(void (^)(NSURLSessionWebSocketMessage *, NSError *))h
+{
+	[_socket receive:^(id value, NSError *error) {
+		NSURLSessionWebSocketMessage *m = !value ? nil : [value isKindOfClass:[NSString class]] ? [[NSURLSessionWebSocketMessage alloc] initWithString:value]
+			: [[NSURLSessionWebSocketMessage alloc] initWithData:value];
+		h(m, error);
+	}];
+}
+- (void)sendPingWithPongReceiveHandler:(void (^)(NSError *))h { [_socket ping:h]; }
+- (void)cancelWithCloseCode:(NSURLSessionWebSocketCloseCode)code reason:(NSData *)reason
+{
+	BOOL started;
+	@synchronized (self) { started = _started; }
+	[_socket closeWithCode:code reason:reason];
+	if (!started)
+		[self cancel];
+}
+- (NSURLSessionWebSocketCloseCode)closeCode { return _socket.closeCode; }
+- (NSData *)closeReason { return _socket.closeReason; }
+- (NSInteger)maximumMessageSize { return _socket.maximumMessageSize; }
+- (void)setMaximumMessageSize:(NSInteger)n { _socket.maximumMessageSize = n; }
+@end
 @implementation NSURLSessionUploadTask
 @end
 @implementation NSURLSessionDownloadTask
@@ -2197,6 +2324,27 @@ static NSURLSession *sharedSession;
 	t->_resume = info;
 	return (id)t;
 }
+
+- (NSURLSessionWebSocketTask *)webSocketTaskWithRequest:(NSURLRequest *)q protocols:(NSArray *)protocols
+{
+	NSURLSessionWebSocketTask *t = (id)[self _cfnTask:[NSURLSessionWebSocketTask class] kind:KIND_DATA request:q upload:nil handler:nil];
+	NSURLSessionTask *task = t;
+	NSOperationQueue *queue = _queue;
+	id delegate = _delegate;
+	NSURLSession *session = self;
+	task->_socketProtocols = [protocols copy];
+	task->_name = [task->_name stringByReplacingOccurrencesOfString:@"LocalDataTask" withString:@"LocalWebSocketTask"];
+	task->_socket = [CFNSocket new];
+	task->_socket.deliver = ^(void (^block)(void)) { [queue addOperationWithBlock:block]; };
+	if ([delegate respondsToSelector:@selector(URLSession:webSocketTask:didCloseWithCode:reason:)]) {
+		__weak NSURLSessionWebSocketTask *weak = t;
+		task->_socket.closed = ^(NSInteger code, NSData *reason) { [delegate URLSession:session webSocketTask:weak didCloseWithCode:code reason:reason]; };
+	}
+	return t;
+}
+- (NSURLSessionWebSocketTask *)webSocketTaskWithRequest:(NSURLRequest *)q { return [self webSocketTaskWithRequest:q protocols:nil]; }
+- (NSURLSessionWebSocketTask *)webSocketTaskWithURL:(NSURL *)u { return [self webSocketTaskWithRequest:[NSURLRequest requestWithURL:u] protocols:nil]; }
+- (NSURLSessionWebSocketTask *)webSocketTaskWithURL:(NSURL *)u protocols:(NSArray *)p { return [self webSocketTaskWithRequest:[NSURLRequest requestWithURL:u] protocols:p]; }
 
 - (void)_cfnDone:(NSURLSessionTask *)t
 {

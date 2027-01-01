@@ -2171,6 +2171,199 @@ static void cfurl(void)
 }
 #undef F
 
+static NSString *textAt(NSString *path)
+{
+	__block NSString *text = nil;
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	[[[NSURLSession sharedSession] dataTaskWithURL:U(path) completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+		text = [[NSString alloc] initWithData:d ?: [NSData data] encoding:NSUTF8StringEncoding];
+		dispatch_semaphore_signal(done);
+	}] resume];
+	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+	return text;
+}
+
+/* ---- WebSocket tasks */
+@interface Socket : NSObject <NSURLSessionWebSocketDelegate> {
+@public
+	dispatch_semaphore_t opened, done;
+}
+@end
+@implementation Socket
+- (instancetype)init
+{
+	if ((self = [super init])) {
+		opened = dispatch_semaphore_create(0);
+		done = dispatch_semaphore_create(0);
+	}
+	return self;
+}
+- (void)URLSession:(NSURLSession *)s webSocketTask:(NSURLSessionWebSocketTask *)t didOpenWithProtocol:(NSString *)protocol
+{
+	P(@"  open protocol %@ status %ld state %ld", protocol, (long)[(NSHTTPURLResponse *)t.response statusCode], (long)t.state);
+	dispatch_semaphore_signal(opened);
+}
+- (void)URLSession:(NSURLSession *)s webSocketTask:(NSURLSessionWebSocketTask *)t didCloseWithCode:(NSURLSessionWebSocketCloseCode)code reason:(NSData *)reason
+{
+	P(@"  closed code %ld reason %@", (long)code, reason);
+}
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e
+{
+	P(@"  complete %@ %ld state %ld", e.domain, (long)e.code, (long)t.state);
+	dispatch_semaphore_signal(done);
+}
+@end
+
+static long waitFor(dispatch_semaphore_t s) { return dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)); }
+
+static void receive(NSURLSessionWebSocketTask *t)
+{
+	dispatch_semaphore_t got = dispatch_semaphore_create(0);
+	[t receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *m, NSError *e) {
+		if (m)
+			P(@"  received type %ld %@ data %lu string %lu", (long)m.type, m.string.length < 60 ? m.string : @"(long)", (unsigned long)m.data.length, (unsigned long)m.string.length);
+		else
+			P(@"  receive error %@ %ld", e.domain, (long)e.code);
+		dispatch_semaphore_signal(got);
+	}];
+	if (waitFor(got))
+		P(@"  receive: nothing");
+}
+
+static void sendText(NSURLSessionWebSocketTask *t, NSString *text)
+{
+	dispatch_semaphore_t sent = dispatch_semaphore_create(0);
+	[t sendMessage:[[C(@"NSURLSessionWebSocketMessage") alloc] initWithString:text] completionHandler:^(NSError *e) {
+		P(@"  sent %@ %@ %ld", text.length < 60 ? text : @"(long)", e.domain, (long)e.code);
+		dispatch_semaphore_signal(sent);
+	}];
+	if (waitFor(sent))
+		P(@"  send: no answer");
+}
+
+static void socketCase(NSString *name, NSString *path, NSArray *protocols, void (^body)(NSURLSessionWebSocketTask *, Socket *))
+{
+	P(@"-- %@", name);
+	Socket *d = [Socket new];
+	NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration] delegate:d delegateQueue:nil];
+	NSURL *u = [NSURL URLWithString:[[base stringByReplacingOccurrencesOfString:@"http:" withString:@"ws:"] stringByAppendingString:path]];
+	NSURLSessionWebSocketTask *t = protocols ? [s webSocketTaskWithURL:u protocols:protocols] : [s webSocketTaskWithURL:u];
+	P(@"  before max %ld code %ld reason %@ state %ld", (long)t.maximumMessageSize, (long)t.closeCode, t.closeReason, (long)t.state);
+	body(t, d);
+	usleep(300000);
+	P(@"  after code %ld reason %@ state %ld error %@ %ld", (long)t.closeCode, t.closeReason, (long)t.state, t.error.domain, (long)t.error.code);
+	[s invalidateAndCancel];
+	NSString *log = textAt(@"/wslog");
+	P(@"  server:\n%@", log);
+}
+
+static void websocket(void)
+{
+	socketCase(@"echo", @"/ws/echo", nil, ^(NSURLSessionWebSocketTask *t, Socket *d) {
+		[t resume];
+		waitFor(d->opened);
+		sendText(t, @"hello");
+		receive(t);
+		dispatch_semaphore_t sent = dispatch_semaphore_create(0);
+		[t sendMessage:[[C(@"NSURLSessionWebSocketMessage") alloc] initWithData:[@"bytes" dataUsingEncoding:NSUTF8StringEncoding]] completionHandler:^(NSError *e) {
+			P(@"  sent data %@", e);
+			dispatch_semaphore_signal(sent);
+		}];
+		waitFor(sent);
+		receive(t);
+		sendText(t, [@"" stringByPaddingToLength:200 withString:@"ab" startingAtIndex:0]);
+		receive(t);
+		sendText(t, [@"" stringByPaddingToLength:70000 withString:@"ab" startingAtIndex:0]);
+		receive(t);
+		sendText(t, @"frag");
+		receive(t);
+		sendText(t, @"ping");
+		receive(t);
+		dispatch_semaphore_t pong = dispatch_semaphore_create(0);
+		[t sendPingWithPongReceiveHandler:^(NSError *e) {
+			P(@"  pong %@ %ld", e.domain, (long)e.code);
+			dispatch_semaphore_signal(pong);
+		}];
+		waitFor(pong);
+		[t cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:[@"done" dataUsingEncoding:NSUTF8StringEncoding]];
+		waitFor(d->done);
+		sendText(t, @"late");
+		receive(t);
+	});
+	socketCase(@"before resume", @"/ws/early", @[@"one", @"two"], ^(NSURLSessionWebSocketTask *t, Socket *d) {
+		[t sendMessage:[[C(@"NSURLSessionWebSocketMessage") alloc] initWithString:@"early"] completionHandler:^(NSError *e) { P(@"  early sent %@", e); }];
+		[t resume];
+		receive(t);
+		[t cancel];
+		waitFor(d->done);
+	});
+	socketCase(@"server closes", @"/ws/close", nil, ^(NSURLSessionWebSocketTask *t, Socket *d) {
+		[t resume];
+		waitFor(d->opened);
+		sendText(t, @"close:1001:going");
+		receive(t);
+		waitFor(d->done);
+		sendText(t, @"late");
+	});
+	socketCase(@"server closes without code", @"/ws/close0", nil, ^(NSURLSessionWebSocketTask *t, Socket *d) {
+		[t resume];
+		sendText(t, @"close:0:");
+		receive(t);
+		waitFor(d->done);
+	});
+	socketCase(@"dropped", @"/ws/drop", nil, ^(NSURLSessionWebSocketTask *t, Socket *d) {
+		[t resume];
+		sendText(t, @"drop");
+		receive(t);
+		waitFor(d->done);
+	});
+	socketCase(@"too long", @"/ws/big", nil, ^(NSURLSessionWebSocketTask *t, Socket *d) {
+		t.maximumMessageSize = 100;
+		[t resume];
+		sendText(t, @"big:100");
+		receive(t);
+		sendText(t, @"big:101");
+		receive(t);
+		waitFor(d->done);
+	});
+	socketCase(@"bad text", @"/ws/badtext", nil, ^(NSURLSessionWebSocketTask *t, Socket *d) {
+		[t resume];
+		sendText(t, @"badtext");
+		receive(t);
+		waitFor(d->done);
+	});
+	socketCase(@"no upgrade", @"/hello", nil, ^(NSURLSessionWebSocketTask *t, Socket *d) {
+		[t resume];
+		receive(t);
+		waitFor(d->done);
+		P(@"  status %ld", (long)[(NSHTTPURLResponse *)t.response statusCode]);
+	});
+	socketCase(@"bad accept", @"/wsbad", nil, ^(NSURLSessionWebSocketTask *t, Socket *d) {
+		[t resume];
+		receive(t);
+		waitFor(d->done);
+	});
+	socketCase(@"cancel with no reason", @"/ws/bare", nil, ^(NSURLSessionWebSocketTask *t, Socket *d) {
+		[t resume];
+		waitFor(d->opened);
+		[t cancelWithCloseCode:NSURLSessionWebSocketCloseCodeGoingAway reason:nil];
+		P(@"  at once code %ld state %ld", (long)t.closeCode, (long)t.state);
+		waitFor(d->done);
+	});
+	socketCase(@"deflate", @"/wsdeflate", nil, ^(NSURLSessionWebSocketTask *t, Socket *d) {
+		[t resume];
+		for (int i = 0; i < 2; i++) {
+			sendText(t, [@"" stringByPaddingToLength:300 withString:@"ab" startingAtIndex:0]);
+			receive(t);
+		}
+		[t cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
+		waitFor(d->done);
+	});
+	P(@"-- message");
+	NSURLSessionWebSocketMessage *m = [[C(@"NSURLSessionWebSocketMessage") alloc] initWithString:@"s"], *n = [[C(@"NSURLSessionWebSocketMessage") alloc] initWithData:[NSData data]];
+	P(@"  %ld %@ %@ / %ld %@ %lu", (long)m.type, m.string, m.data, (long)n.type, n.string, (unsigned long)n.data.length);
+}
+
 /* ---- public suffixes and error texts */
 static void suffix(void)
 {
@@ -2195,17 +2388,6 @@ static void suffix(void)
 	}
 }
 
-static NSString *textAt(NSString *path)
-{
-	__block NSString *text = nil;
-	dispatch_semaphore_t done = dispatch_semaphore_create(0);
-	[[[NSURLSession sharedSession] dataTaskWithURL:U(path) completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-		text = [[NSString alloc] initWithData:d ?: [NSData data] encoding:NSUTF8StringEncoding];
-		dispatch_semaphore_signal(done);
-	}] resume];
-	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-	return text;
-}
 
 /* ---- resume data of download tasks ---- */
 @interface Resumed : NSObject <NSURLSessionDownloadDelegate> {
@@ -2505,7 +2687,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }, @"private": ^{ private(); }, @"cfurl": ^{ cfurl(); }, @"suffix": ^{ suffix(); }, @"resume": ^{ resume(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }, @"private": ^{ private(); }, @"cfurl": ^{ cfurl(); }, @"suffix": ^{ suffix(); }, @"websocket": ^{ websocket(); }, @"resume": ^{ resume(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();
