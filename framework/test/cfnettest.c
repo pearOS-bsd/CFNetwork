@@ -968,7 +968,17 @@ static void cfhttp(void) {
 	CFReadStreamClose(in);
 }
 
+/* On pearOS the time-out of a run loop pass can be lost (runloop_stall.c); CFNETTEST_POKE wakes the main one now and then */
+static void *poke(void *loop) {
+	for (;;) { usleep(200000); CFRunLoopWakeUp((CFRunLoopRef)loop); }
+	return NULL;
+}
+
 int main(int argc, char **argv) {
+	if (getenv("CFNETTEST_POKE")) {
+		pthread_t t;
+		pthread_create(&t, NULL, poke, (void *)CFRunLoopGetMain());
+	}
 	if (argc != 3) return 2;
 	setvbuf(stdout, NULL, _IONBF, 0);
 	lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);

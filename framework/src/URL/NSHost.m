@@ -80,6 +80,9 @@ static void add(NSMutableArray *list, NSString *s)
 						}
 				freeifaddrs(all);
 			}
+			/* a machine with no address has no name, whatever its host name (macOS 26.7.2's NSHost on pearOS without interfaces) */
+			if (!addresses.count)
+				[names removeAllObjects];
 		} else if (_cfnKey) {
 			struct addrinfo hints = { .ai_socktype = SOCK_STREAM, .ai_flags = _cfnKind == 2 ? AI_NUMERICHOST : 0 }, *found = NULL;
 			if (!getaddrinfo(_cfnKey.UTF8String, NULL, &hints, &found)) {
@@ -103,7 +106,12 @@ static void add(NSMutableArray *list, NSString *s)
 - (NSString *)address { return self.addresses.firstObject; }
 - (NSString *)localizedName
 {
-	return _cfnKind == 0 ? CFBridgingRelease(SCDynamicStoreCopyComputerName(NULL, NULL)) : nil;
+	if (_cfnKind != 0)
+		return nil;
+	NSString *computer = CFBridgingRelease(SCDynamicStoreCopyComputerName(NULL, NULL));
+	char own[256] = "";
+	/* with no computer name, the host name (read from -[NSHost localizedName] of macOS 26.7.2) */
+	return computer ?: gethostname(own, sizeof(own) - 1) ? nil : @(own);
 }
 
 /* hosts that share an address are the same host */

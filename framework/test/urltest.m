@@ -2192,6 +2192,11 @@ int main(int argc, char **argv)
 		if (argc < 4) { fprintf(stderr, "usage: urltest system|ours PORT SECTION [TLSPORT PROXYPORT SOCKSPORT]\n"); return 2; }
 		if (argc >= 7) { tlsPort = atoi(argv[4]); proxyPort = atoi(argv[5]); socksPort = atoi(argv[6]); }
 		setvbuf(stdout, NULL, _IOLBF, 0);
+		/* On pearOS the time-out of a run loop pass can be lost (framework/test/runloop_stall.c); URLTEST_POKE wakes the main one now and then */
+		if (getenv("URLTEST_POKE")) {
+			CFRunLoopRef main = CFRunLoopGetMain();
+			dispatch_async(dispatch_get_global_queue(0, 0), ^{ for (;;) { usleep(200000); CFRunLoopWakeUp(main); } });
+		}
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
