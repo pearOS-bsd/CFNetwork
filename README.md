@@ -10,8 +10,12 @@ the proxy functions Apple's release lacks are in `src/Proxies/ProxyAPI.inc` (BSD
     sh framework/build.sh [OUTDIR]        # macOS, or FreeBSD with the header tree of dyld/tools/sdk (no Mac needed)
     sh framework/test/run.sh OUTDIR       # on a Mac or pearOS: the same program on the system's framework and on ours
 
-CI builds on FreeBSD and compares on macOS 26.  507 of the 953 names macOS 26.7.2 exports are defined, so the framework does **not** replace the one of the
-dyld cache yet (other images import 521 names) and the image default is not switched.
+CI builds on FreeBSD and compares on macOS 26.  611 of the 953 names macOS 26.7.2 exports are defined; of the 572 names other images of the dyld cache import,
+131 are not.  So the framework is **not** the image's default yet.  In place of Apple's (`DYLD_FRAMEWORK_PATH`) every urltest section equals macOS 26.7.2 on a
+Mac; on pearOS (2027-01-01) the same, except that loads waited for on a run loop with a time limit can hang there (see below).
+
+Also there: the C interface of requests, responses, cookie storages, caches and storage sessions, public suffixes (`upstream/publicsuffix`), WebSocket tasks,
+task metrics and HTTP Strict Transport Security (`_NSHSTSStorage`).
 
 ## URL loading
 `framework/src/URL` (Objective-C, BSD-2-Clause): NSURLRequest, NSURLResponse, NSHTTPCookie and its storage, NSURLCache, NSURLSession over HTTP/1.1 and HTTP/2, NSURLConnection,
@@ -42,7 +46,7 @@ Run on pearOS (image dv26, with trustd and securityd running): with our streams 
 and h2; the only differences are error texts that Foundation formats.  The image's own (Apple's) CFNetwork answers differently there in tls, proxy and h2.
 The parts added after that run (NSURLProtocol, kept connections, NSURLDownload, keychain passwords, TLS 1.3) have not been run on pearOS yet.
 
-Not there: HTTP/3, Brotli, NTLM and Negotiate challenges, proxy passwords for SOCKS, background sessions, resume data, WebSocket, ftp URLs.
+Not there: HTTP/3, Brotli, NTLM and Negotiate challenges, proxy passwords for SOCKS, background sessions, ftp URLs.
 
 ## Not done
 Most of the private `_CF*` interface, CFHTTPStream (`CFReadStreamCreateForHTTPRequest`), the FTP streams, the HTTP server,
