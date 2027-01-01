@@ -2171,6 +2171,30 @@ static void cfurl(void)
 }
 #undef F
 
+/* ---- public suffixes and error texts */
+static void suffix(void)
+{
+	const char *(*tld)(const char *, size_t, Boolean) = priv("_CFHostGetTopLevelDomain");
+	Boolean (*is)(CFStringRef) = priv("_CFHostIsDomainTopLevel"), (*cert)(CFStringRef) = priv("_CFHostIsDomainTopLevelForCertificatePolicy");
+	const char *names[] = {"com", "co.uk", "example.com", "a.b.example.co.uk", "uk", "localhost", "foo.localhost", "x.github.io", "github.io", "s3.amazonaws.com", "appspot.com",
+		"ck", "www.ck", "a.ck", "b.a.ck", "city.kobe.jp", "x.kobe.jp", "kobe.jp", "unknowntld", "a.unknowntld", "COM", "Example.Co.UK", "example.com.", ".com", "com.",
+		"127.0.0.1", "1.2.3.4", "::1", "xn--p1ai", "рф", "a..com", "", ".", "blogspot.com"};
+	for (int i = 0; i < sizeof(names) / sizeof(*names); i++) {
+		size_t n = strlen(names[i]);
+		const char *a = tld(names[i], n, 0), *b = tld(names[i], n, 1);
+		CFStringRef s = CFStringCreateWithCString(NULL, names[i], kCFStringEncodingUTF8);
+		P(@"[%s] %s | %s | %d %d", names[i], a ?: "none", b ?: "none", is(s), cert(s));
+		CFRelease(s);
+	}
+	CFStringRef (*text)(long, CFStringRef) = priv("_CFNetworkErrorCopyLocalizedDescriptionWithHostname");
+	CFStringRef (*why)(long) = priv("_CFNetworkErrorGetLocalizedFailureReason"), (*advice)(long) = priv("_CFNetworkErrorGetLocalizedRecoverySuggestion");
+	for (long code = -3100; code <= 320; code++) {
+		NSString *a = CFBridgingRelease(text(code, NULL)), *b = CFBridgingRelease(text(code, CFSTR("host.example")));
+		if (a || b || why(code) || advice(code))
+			P(@"%ld|%@|%@|%@|%@", code, a, b, why(code), advice(code));
+	}
+}
+
 static NSString *textAt(NSString *path)
 {
 	__block NSString *text = nil;
@@ -2481,7 +2505,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }, @"private": ^{ private(); }, @"cfurl": ^{ cfurl(); }, @"resume": ^{ resume(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }, @"private": ^{ private(); }, @"cfurl": ^{ cfurl(); }, @"suffix": ^{ suffix(); }, @"resume": ^{ resume(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

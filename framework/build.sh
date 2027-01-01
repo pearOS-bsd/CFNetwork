@@ -56,6 +56,7 @@ else
 	. "$F_/link-freebsd.sh"
 fi
 cp "$S/Resources/PACSupport.js" "$V/Resources/"
+cp "$R/upstream/publicsuffix/public_suffix_list.dat" "$V/Resources/"
 cp "$R/upstream/apple-CFNetwork/English.lproj/Localizable.strings" "$V/Resources/en.lproj/"
 cp "$F_/Info.plist" "$V/Resources/Info.plist"
 ln -sfn A "$O/CFNetwork.framework/Versions/Current"
