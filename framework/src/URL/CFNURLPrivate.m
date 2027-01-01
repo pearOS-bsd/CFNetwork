@@ -174,3 +174,84 @@ void _CFNetworkResetHSTS(CFURLRef url, CFTypeRef session)
 	if (host)
 		[hstsOf(session) resetHSTSForHost:host];
 }
+
+/* ---- what WebKit asks for (urltest section "webkit") */
+
+/* ten limits of the HTTP connection cache by number, with the values macOS 26.7.2 starts with; the fifth cannot be set, and setting the seventh or ninth to
+ * another value than it starts with sets the one after it too.  Kept for the program that set them: the loader's own limit is the session
+ * configuration's HTTPMaximumConnectionsPerHost. */
+static uint32_t connectionLimits[10] = { 6, 4, 2, 4, 0, 1, 30, 13, 120, 15 };
+void _CFNetworkHTTPConnectionCacheSetLimit(int which, CFIndex limit)
+{
+	if (which < 0 || which >= 10 || which == 4)
+		return;
+	connectionLimits[which] = (uint32_t)limit;
+	if ((which == 6 && limit != 30) || (which == 8 && limit != 120))
+		connectionLimits[which + 1] = (uint32_t)limit;
+}
+CFIndex _CFNetworkHTTPConnectionCacheGetLimit(int which) { return which >= 0 && which < 10 ? connectionLimits[which] : 0; }
+
+CFStringRef _CFURLCacheCopyCacheDirectory(CFTypeRef cache)
+{
+	NSString *d = cache ? [CACHE(cache) _cfnDirectory] : nil;
+	return d ? (CFStringRef)CFBridgingRetain([d copy]) : NULL;
+}
+void _CFURLCachePurgeMemoryCache(CFTypeRef cache) { [CACHE(cache) _cfnPurgeMemory]; }
+
+CFDataRef CFHTTPCookieStorageCreateIdentifyingData(CFAllocatorRef a, CFTypeRef storage)
+{
+	return storage ? (CFDataRef)CFBridgingRetain([JAR(storage) _cfnIdentifyingData]) : NULL;
+}
+CFTypeRef CFHTTPCookieStorageCreateFromIdentifyingData(CFAllocatorRef a, CFDataRef data)
+{
+	NSHTTPCookieStorage *s = [NSHTTPCookieStorage _cfnFromIdentifyingData:(__bridge NSData *)data];
+	return s ? OUT(s) : NULL;
+}
+
+void CFURLConnectionInvalidateConnectionCache(void) { [NSURLConnection _cfnCloseConnections]; }
+
+/* the App Transport Security dictionary of the program, as one process hands it to another */
+static NSData *ats;
+CFDataRef _CFNetworkCopyATSContext(void)
+{
+	@synchronized ([NSData class]) {
+		if (!ats) {
+			/* a program without a bundle identifier is let load anything, and says why */
+			NSDictionary *d = NSBundle.mainBundle.infoDictionary[@"NSAppTransportSecurity"] ?:
+				NSBundle.mainBundle.bundleIdentifier ? @{} : @{@"NSAllowsArbitraryLoads": @YES, @"_ATSHasAppleBundleException": @YES};
+			ats = [NSPropertyListSerialization dataWithPropertyList:d format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
+		}
+		return (CFDataRef)CFBridgingRetain(ats);
+	}
+}
+/* only the first context counts */
+Boolean _CFNetworkSetATSContext(CFDataRef context)
+{
+	@synchronized ([NSData class]) {
+		if (ats)
+			return false;
+		ats = [(__bridge NSData *)context copy];
+		return true;
+	}
+}
+
+static NSDictionary *proxyOverride;
+NSDictionary *CFNOverrideProxySettings(void) { @synchronized ([NSData class]) { return proxyOverride; } }
+void _CFNetworkSetOverrideSystemProxySettings(CFDictionaryRef settings)
+{
+	@synchronized ([NSData class]) { proxyOverride = [(__bridge NSDictionary *)settings copy]; }
+}
+
+CFDictionaryRef _CFNetworkCopyHSTSPolicies(CFTypeRef session)
+{
+	return (CFDictionaryRef)CFBridgingRetain([(session ? ((__bridge CFNStorageSession *)session)->_hsts : [_NSHSTSStorage sharedPersistentStore]) _cfnPolicies]);
+}
+
+CFStringRef _CFNetworkCopyDefaultUserAgentString(void) { return (CFStringRef)CFBridgingRetain(CFNUserAgentString()); }
+CFStringRef _CFNetworkCopyPreferredLanguageCode(void) { return (CFStringRef)CFBridgingRetain(CFNAcceptLanguage()); }
+
+void _CFURLConnectionSetFrameworkStubs(const CFNKeychainCalls *calls)
+{
+	if (calls && !calls->version)
+		CFNKeychain = *calls;
+}

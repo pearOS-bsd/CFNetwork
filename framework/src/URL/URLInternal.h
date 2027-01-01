@@ -16,6 +16,9 @@
 #define _NSURLFileProtocol PEAR_NSURLFileProtocol
 #define NSAboutURLProtocol PEARNSAboutURLProtocol
 #define _NSHSTSStorage PEAR_NSHSTSStorage
+#define _NSHTTPAlternativeServicesStorage PEAR_NSHTTPAlternativeServicesStorage
+#define _NSHTTPAlternativeServiceEntry PEAR_NSHTTPAlternativeServiceEntry
+#define _NSHTTPAlternativeServicesFilter PEAR_NSHTTPAlternativeServicesFilter
 #define CFNProtocolLoad PEARProtocolLoad
 #endif
 
@@ -55,6 +58,59 @@ NSString *CFNCanonicalHeader(NSString *name);
 - (void)handleSTSHeader:(NSString *)header forURL:(NSURL *)url;
 - (BOOL)shouldPromoteHostToHTTPS:(NSString *)host;
 - (void)resetHSTSForHost:(NSString *)host;
+- (NSDictionary *)_cfnPolicies;
+@end
+
+@interface NSHTTPCookieStorage (CFNIdentifying)
+- (NSData *)_cfnIdentifyingData;
++ (NSHTTPCookieStorage *)_cfnFromIdentifyingData:(NSData *)data;
+@end
+
+@interface NSURLCache (CFNPurge)
+- (NSString *)_cfnDirectory;
+- (void)_cfnPurgeMemory;
+@end
+
+@interface NSURLSession (CFNConnections)
+- (void)_cfnCloseIdle;
+@end
+
+@interface NSURLConnection (CFNConnections)
++ (void)_cfnCloseConnections;
+@end
+
+/* the program's own dictionary in place of the system's proxy settings, or nil */
+NSDictionary *CFNOverrideProxySettings(void);
+NSString *CFNUserAgentString(void);
+NSString *CFNAcceptLanguage(void);
+/* the keychain calls of the loader, which a program may replace (_CFURLConnectionSetFrameworkStubs) */
+typedef struct {
+	CFIndex version;
+	OSStatus (*copyMatching)(CFDictionaryRef, CFTypeRef *);
+	OSStatus (*add)(CFDictionaryRef, CFTypeRef *);
+	OSStatus (*update)(CFDictionaryRef, CFDictionaryRef);
+	OSStatus (*remove)(CFDictionaryRef);
+} CFNKeychainCalls;
+extern CFNKeychainCalls CFNKeychain;
+
+@interface _NSHTTPAlternativeServiceEntry : NSObject <NSCopying>
+@property (strong) NSString *host, *alternateHost, *partition;
+@property NSInteger port, alternatePort, serviceType;
+@property (strong) NSDate *expirationDate;
+@end
+
+@interface _NSHTTPAlternativeServicesFilter : NSObject <NSCopying>
++ (instancetype)emptyFilter;
+@property (strong) NSString *host, *partition;
+@property NSInteger port;
+@end
+
+@interface _NSHTTPAlternativeServicesStorage : NSObject
++ (instancetype)sharedPersistentStore;
+- (instancetype)initInMemoryStore;
+- (instancetype)initPersistentStoreWithURL:(NSURL *)url;
+@property (readonly) NSURL *path;
+@property BOOL canSuspendLocked;
 @end
 
 @interface _NSURLAppSSOProtocol : NSURLProtocol

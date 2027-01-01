@@ -136,6 +136,21 @@ static BOOL address(NSString *host)
 
 - (NSArray *)nonPreloadedHosts { @synchronized (self) { return _hosts.allKeys; } }
 
+/* as _CFNetworkCopyHSTSPolicies gives them: the expiry is a string */
+- (NSDictionary *)_cfnPolicies
+{
+	NSMutableDictionary *out = [NSMutableDictionary dictionary];
+	@synchronized (self) {
+		for (NSString *host in _hosts) {
+			NSMutableDictionary *p = [@{@"_kCFNetworkHSTSExpiry": [NSString stringWithFormat:@"%f", [_hosts[host][@"Expiry"] doubleValue]]} mutableCopy];
+			if ([_hosts[host][@"Include Subdomains"] boolValue])
+				p[@"_kCFNetworkHSTSIncludeSubDomains"] = @YES;
+			out[host] = p;
+		}
+	}
+	return out;
+}
+
 - (void)resetHSTSForHost:(NSString *)host
 {
 	@synchronized (self) {

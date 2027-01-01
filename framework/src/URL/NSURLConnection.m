@@ -193,6 +193,7 @@ static NSURLSession *connectionSession(void)
 @end
 
 @implementation NSURLConnection
++ (void)_cfnCloseConnections { [connectionSession() _cfnCloseIdle]; }
 + (BOOL)canHandleRequest:(NSURLRequest *)request
 {
 	return CFNRegisteredClassFor(request) != Nil;

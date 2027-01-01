@@ -410,7 +410,8 @@ static NSArray *fileCookies(NSData *d)
 			if (!s[0] || !s[1] || !s[2] || !s[3])
 				continue;
 			NSMutableDictionary *props = [@{NSHTTPCookieDomain: s[0], NSHTTPCookieName: s[1], NSHTTPCookiePath: s[2], NSHTTPCookieValue: s[3],
-				NSHTTPCookieExpires: [NSDate dateWithTimeIntervalSinceReferenceDate:expiry], NSHTTPCookieVersion: @(version)} mutableCopy];
+				NSHTTPCookieVersion: @(version)} mutableCopy];
+			if (expiry) props[NSHTTPCookieExpires] = [NSDate dateWithTimeIntervalSinceReferenceDate:expiry];
 			if (flags & F_SECURE) props[NSHTTPCookieSecure] = @"TRUE";
 			if (flags & F_HTTPONLY) props[@"HttpOnly"] = @YES;
 			if ((flags & F_STRICT) == F_STRICT) props[NSHTTPCookieSameSitePolicy] = @"strict";
@@ -428,6 +429,21 @@ static NSArray *fileCookies(NSData *d)
 		}
 	}
 	return out;
+}
+
+/* ---- identifying data: what names a storage to another process ([0, accept policy, [], "%ident%", {urlstring}] for a file, [0, policy, [], "%mem%", count,
+ * one page per cookie] for one in memory; macOS 26.7.2, urltest section "webkit") ---- */
+
+static NSData *page(NSHTTPCookie *c)
+{
+	NSData *r = record(c);
+	NSMutableData *page = [NSMutableData data];
+	put32be(page, 0x100);
+	put32le(page, 1);
+	put32le(page, 16);
+	put32le(page, 0);
+	[page appendData:r];
+	return page;
 }
 
 /* ---- the storage ---- */
@@ -456,6 +472,51 @@ static NSArray *fileCookies(NSData *d)
 	return self;
 }
 - (instancetype)init { return [self _initCFNFile:nil]; }
+
+- (NSData *)_cfnIdentifyingData
+{
+	[self _cfnSave];
+	__block NSArray *list = nil;
+	dispatch_sync(_queue, ^{
+		NSMutableArray *a = [NSMutableArray arrayWithObjects:@0, @(self->_policy), @[], nil];
+		if (self->_file) {
+			[a addObject:@"%ident%"];
+			[a addObject:@{@"urlstring": self->_file}];
+		} else {
+			[a addObject:@"%mem%"];
+			[a addObject:@(self->_cookies.count)];
+			for (NSHTTPCookie *c in self->_cookies)
+				[a addObject:page(c)];
+		}
+		list = a;
+	});
+	return [NSPropertyListSerialization dataWithPropertyList:list format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
+}
+
++ (NSHTTPCookieStorage *)_cfnFromIdentifyingData:(NSData *)data
+{
+	NSArray *a = data ? [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:NULL] : nil;
+	if (![a isKindOfClass:[NSArray class]] || a.count < 5 || ![a[1] isKindOfClass:[NSNumber class]])
+		return nil;
+	NSHTTPCookieStorage *s = nil;
+	if ([a[3] isEqual:@"%ident%"] && [a[4] isKindOfClass:[NSDictionary class]] && [a[4][@"urlstring"] isKindOfClass:[NSString class]]) {
+		s = [[NSHTTPCookieStorage alloc] _initCFNFile:a[4][@"urlstring"]];
+	} else if ([a[3] isEqual:@"%mem%"]) {
+		s = [[NSHTTPCookieStorage alloc] _initCFNFile:nil];
+		for (NSUInteger i = 5; i < a.count; i++) {
+			if (![a[i] isKindOfClass:[NSData class]])
+				continue;
+			/* a page in the wrapping of a cookie file */
+			NSMutableData *file = [NSMutableData dataWithBytes:"cook" length:4];
+			put32be(file, 1);
+			put32be(file, (uint32_t)[a[i] length]);
+			[file appendData:a[i]];
+			[s->_cookies addObjectsFromArray:fileCookies(file)];
+		}
+	}
+	s->_policy = [a[1] unsignedIntegerValue];
+	return s;
+}
 
 static NSHTTPCookieStorage *shared;
 

@@ -361,6 +361,15 @@ static NSData *column(sqlite3_stmt *s, int i)
 	});
 	return (NSUInteger)used;
 }
+- (NSString *)_cfnDirectory { return _diskCapacity ? _folder : nil; }
+- (void)_cfnPurgeMemory
+{
+	dispatch_sync(_queue, ^{
+		[self->_memory removeAllObjects];
+		[self->_order removeAllObjects];
+		self->_memoryUsage = 0;
+	});
+}
 - (void)_cfnFlush {}
 
 @end

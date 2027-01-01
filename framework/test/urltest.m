@@ -2851,6 +2851,167 @@ static void nshost(void)
 }
 
 
+/* ---- the private names WebKit binds: alternative services, connection cache limits, cache, identifying data of cookie storages, ATS context, proxy override */
+@interface NSObject (WebKitNames)
+- (id)entries;
+- (id)HTTPServiceEntriesWithFilter:(id)filter;
+- (void)storeHTTPServiceEntry:(id)entry;
+- (void)removeHTTPAlternativeServiceEntriesWithHost:(id)host port:(long)port;
+- (void)removeHTTPAlternativeServiceEntriesWithRegistrableDomain:(id)domain;
+- (void)removeHTTPAlternativeServiceEntriesCreatedAfterDate:(id)date;
++ (id)emptyFilter;
+- (void)setHost:(id)host;
+- (void)setPort:(long)port;
+- (void)setAlternateHost:(id)host;
+- (void)setAlternatePort:(long)port;
+- (void)setServiceType:(long)type;
+- (void)setPartition:(id)partition;
+- (void)setExpirationDate:(id)date;
+- (id)alternateHost;
+- (long)alternatePort;
+- (long)serviceType;
+- (id)partition;
+- (id)_cookieStorage;
+@end
+
+static Class private_(NSString *name) { return NSClassFromString([(ours ? @"PEAR" : @"") stringByAppendingString:name]); }
+static id service(NSString *host, long port, NSString *other, long otherPort, long type, double ttl, NSString *partition)
+{
+	id e = [private_(@"_NSHTTPAlternativeServiceEntry") new];
+	[e setHost:host];
+	[e setValue:@(port) forKey:@"port"];
+	[e setAlternateHost:other];
+	[e setAlternatePort:otherPort];
+	[e setServiceType:type];
+	[e setExpirationDate:[NSDate dateWithTimeIntervalSinceNow:ttl]];
+	[e setPartition:partition];
+	return e;
+}
+static void services(NSString *title, NSArray *entries)
+{
+	NSMutableArray *m = [NSMutableArray array];
+	for (id e in entries)
+		[m addObject:[NSString stringWithFormat:@"%@:%ld>%@:%ld t%ld p%@", [e host], [[e valueForKey:@"port"] longValue], [e alternateHost], [e alternatePort], [e serviceType], [e partition]]];
+	P(@"%@: %@", title, [[m sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@" , "]);
+}
+static id filtering(NSString *host, long port, NSString *partition)
+{
+	id f = [private_(@"_NSHTTPAlternativeServicesFilter") emptyFilter];
+	[f setHost:host];
+	[f setValue:@(port) forKey:@"port"];
+	[f setPartition:partition];
+	return f;
+}
+static void identifying(NSString *title, CFTypeRef storage)
+{
+	CFDataRef (*make)(CFAllocatorRef, CFTypeRef) = priv("CFHTTPCookieStorageCreateIdentifyingData");
+	CFTypeRef (*read_)(CFAllocatorRef, CFDataRef) = priv("CFHTTPCookieStorageCreateFromIdentifyingData");
+	CFArrayRef (*all)(CFTypeRef) = priv("CFHTTPCookieStorageCopyCookies");
+	NSData *d = CFBridgingRelease(make(NULL, storage));
+	NSArray *a = d ? [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:NULL] : nil;
+	if (a.count < 4) {
+		P(@"%@: none", title);
+		return;
+	}
+	NSMutableArray *shape = [NSMutableArray array];
+	for (id x in a)
+		[shape addObject:[x isKindOfClass:[NSData class]] ? @"data" : [x isKindOfClass:[NSArray class]] ? @"array" : [x isKindOfClass:[NSDictionary class]] ? [@"dict " stringByAppendingString:[[x allKeys] componentsJoinedByString:@","]] : [x description]];
+	P(@"%@: %@", title, [shape componentsJoinedByString:@" | "]);
+	CFTypeRef again = read_(NULL, (__bridge CFDataRef)d);
+	if (!again) {
+		P(@"  not read");
+		return;
+	}
+	NSMutableArray *names = [NSMutableArray array];
+	for (id c in CFBridgingRelease(all(again)))
+		[names addObject:[NSString stringWithFormat:@"%@=%@ %@%@ secure %d session %d", [c name], [c value], [c domain], [c path], [c isSecure], [c isSessionOnly]]];
+	P(@"  read: %@", [[names sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@" , "]);
+	CFRelease(again);
+}
+
+static void webkit(void)
+{
+	CFIndex (*limit)(int) = priv("_CFNetworkHTTPConnectionCacheGetLimit");
+	void (*setLimit)(int, CFIndex) = priv("_CFNetworkHTTPConnectionCacheSetLimit");
+	for (int i = 0; i < 11; i++) {
+		CFIndex was = limit(i);
+		setLimit(i, 40 + i);
+		P(@"limit %d was %ld set %ld", i, (long)was, (long)limit(i));
+		setLimit(i, was);
+	}
+
+	id st = [[private_(@"_NSHTTPAlternativeServicesStorage") alloc] initInMemoryStore];
+	id x = service(@"a.test.com", 443, @"alt.test.com", 8443, 1, 100, nil);
+	P(@"equal %d %d %d", [x isEqual:[x copy]], [x isEqual:service(@"a.test.com", 443, @"z", 9, 1, 5, nil)], [x isEqual:service(@"a.test.com", 443, @"alt.test.com", 8443, 2, 100, nil)]);
+	services(@"empty", [st entries]);
+	[st storeHTTPServiceEntry:x];
+	[st storeHTTPServiceEntry:service(@"a.test.com", 443, @"other.test.com", 1, 1, 200, nil)];
+	services(@"replaced", [st entries]);
+	[st storeHTTPServiceEntry:service(@"a.test.com", 443, @"alt.test.com", 8443, 2, 100, nil)];
+	[st storeHTTPServiceEntry:service(@"b.test.com", 444, @"alt.test.com", 8443, 1, 100, @"top.com")];
+	[st storeHTTPServiceEntry:service(@"c.other.org", 443, @"c.other.org", 8443, 1, 100, nil)];
+	[st storeHTTPServiceEntry:service(@"old.test.com", 443, @"alt.test.com", 8443, 1, -10, nil)];
+	[st storeHTTPServiceEntry:service(@"D.Test.Com", 443, @"alt.test.com", 8443, 1, 100, nil)];
+	services(@"all", [st entries]);
+	services(@"f empty", [st HTTPServiceEntriesWithFilter:filtering(nil, 0, nil)]);
+	services(@"f nil", [st HTTPServiceEntriesWithFilter:nil]);
+	services(@"f host", [st HTTPServiceEntriesWithFilter:filtering(@"a.test.com", 0, nil)]);
+	services(@"f port", [st HTTPServiceEntriesWithFilter:filtering(nil, 444, nil)]);
+	services(@"f host port", [st HTTPServiceEntriesWithFilter:filtering(@"a.test.com", 443, nil)]);
+	services(@"f partition", [st HTTPServiceEntriesWithFilter:filtering(nil, 0, @"top.com")]);
+	services(@"f b", [st HTTPServiceEntriesWithFilter:filtering(@"b.test.com", 444, nil)]);
+	services(@"f b top", [st HTTPServiceEntriesWithFilter:filtering(@"b.test.com", 444, @"top.com")]);
+	services(@"f upper", [st HTTPServiceEntriesWithFilter:filtering(@"d.test.com", 443, nil)]);
+	[st removeHTTPAlternativeServiceEntriesWithHost:@"a.test.com" port:443];
+	services(@"removed a", [st entries]);
+	[st removeHTTPAlternativeServiceEntriesWithRegistrableDomain:@"test.com"];
+	services(@"removed domain", [st entries]);
+	[st removeHTTPAlternativeServiceEntriesCreatedAfterDate:[NSDate distantPast]];
+	services(@"removed all", [st entries]);
+
+	CFTypeRef (*cacheMake)(CFAllocatorRef, CFStringRef, CFDictionaryRef) = priv("_CFURLStorageSessionCreate");
+	CFTypeRef (*shared)(void) = priv("CFURLCacheCopySharedURLCache");
+	CFStringRef (*directory)(CFTypeRef) = priv("_CFURLCacheCopyCacheDirectory");
+	NSString *dir = CFBridgingRelease(directory(shared()));
+	P(@"cache directory %@ %@", [[dir stringByDeletingLastPathComponent] lastPathComponent], [dir lastPathComponent]);
+
+	CFTypeRef (*defaults)(CFAllocatorRef) = priv("_CFHTTPCookieStorageGetDefault");
+	identifying(@"default storage", defaults(NULL));
+	NSHTTPCookieStorage *memory = [[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration] HTTPCookieStorage];
+	CFTypeRef cf = ours ? (__bridge CFTypeRef)memory : (__bridge CFTypeRef)[(id)memory _cookieStorage];
+	memory.cookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
+	identifying(@"empty memory storage", cf);
+	memory.cookieAcceptPolicy = NSHTTPCookieAcceptPolicyAlways;
+	[memory setCookie:[C(@"NSHTTPCookie") cookieWithProperties:@{NSHTTPCookieName: @"a", NSHTTPCookieValue: @"1", NSHTTPCookieDomain: @"x.com", NSHTTPCookiePath: @"/"}]];
+	[memory setCookie:[C(@"NSHTTPCookie") cookieWithProperties:@{NSHTTPCookieName: @"b", NSHTTPCookieValue: @"2", NSHTTPCookieDomain: @".y.com", NSHTTPCookiePath: @"/p", NSHTTPCookieSecure: @"TRUE", NSHTTPCookieExpires: [NSDate dateWithTimeIntervalSinceNow:1000]}]];
+	identifying(@"memory storage", cf);
+
+	CFDataRef (*ats)(void) = priv("_CFNetworkCopyATSContext");
+	Boolean (*setATS)(CFDataRef) = priv("_CFNetworkSetATSContext");
+	NSData *context = CFBridgingRelease(ats());
+	P(@"ats %@", [[[NSPropertyListSerialization propertyListWithData:context options:0 format:NULL error:NULL] description] stringByReplacingOccurrencesOfString:@"\n" withString:@""]);
+	P(@"ats set %d %d", setATS((__bridge CFDataRef)context), setATS((__bridge CFDataRef)context));
+
+	CFStringRef (*language)(void) = priv("_CFNetworkCopyPreferredLanguageCode");
+	P(@"language %@", CFBridgingRelease(language()));
+
+	/* the program's proxy settings in place of the system's */
+	void (*override)(CFDictionaryRef) = priv("_CFNetworkSetOverrideSystemProxySettings");
+	NSURLSessionConfiguration *c = [C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration];
+	c.timeoutIntervalForRequest = 10;
+	NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:c];
+	for (int i = 0; i < 2; i++) {
+		override(i ? NULL : (__bridge CFDictionaryRef)@{@"HTTPEnable": @1, @"HTTPProxy": @"127.0.0.1", @"HTTPPort": @(proxyPort)});
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		[[s dataTaskWithURL:[NSURL URLWithString:@"http://override.proxied.example/hello"] completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+			P(@"override %d -> %ld %@", !i, (long)[(NSHTTPURLResponse *)r statusCode], e ? @"error" : @"ok");
+			dispatch_semaphore_signal(done);
+		}] resume];
+		dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+	}
+	[s invalidateAndCancel];
+}
+
 /* URLTEST_TRACE=1: where every thread of a program that hangs is, when it is told to end (the threads of the work queue take no signals: their frames are walked) */
 #include <execinfo.h>
 #include <mach/mach.h>
@@ -2904,7 +3065,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }, @"private": ^{ private(); }, @"cfurl": ^{ cfurl(); }, @"suffix": ^{ suffix(); }, @"hsts": ^{ hsts(); }, @"metrics": ^{ metrics(); }, @"websocket": ^{ websocket(); }, @"resume": ^{ resume(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }, @"private": ^{ private(); }, @"cfurl": ^{ cfurl(); }, @"suffix": ^{ suffix(); }, @"hsts": ^{ hsts(); }, @"webkit": ^{ webkit(); }, @"metrics": ^{ metrics(); }, @"websocket": ^{ websocket(); }, @"resume": ^{ resume(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

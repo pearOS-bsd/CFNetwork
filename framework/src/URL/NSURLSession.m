@@ -36,6 +36,7 @@ const float NSURLSessionTaskPriorityDefault = 0.5, NSURLSessionTaskPriorityLow =
 	NSDictionary *_proxies, *_headers;
 	NSHTTPCookieAcceptPolicy _cookiePolicy;
 	_NSHSTSStorage *_hsts;
+	_NSHTTPAlternativeServicesStorage *_alternatives;
 	NSHTTPCookieStorage *_cookies;
 	NSURLCredentialStorage *_credentials;
 	NSURLCache *_cache;
@@ -65,6 +66,7 @@ static NSURLSessionConfiguration *blank(Class c)
 	s->_cookies = [NSHTTPCookieStorage sharedHTTPCookieStorage];
 	s->_cache = [NSURLCache sharedURLCache];
 	s->_hsts = [_NSHSTSStorage sharedPersistentStore];
+	s->_alternatives = [_NSHTTPAlternativeServicesStorage sharedPersistentStore];
 	s->_credentials = [NSURLCredentialStorage sharedCredentialStorage];
 	return s;
 }
@@ -73,6 +75,7 @@ static NSURLSessionConfiguration *blank(Class c)
 	NSURLSessionConfiguration *s = blank(self);
 	s->_cookies = [[NSHTTPCookieStorage alloc] _initCFNFile:nil];
 	s->_hsts = [[_NSHSTSStorage alloc] initInMemoryStore];
+	s->_alternatives = [[_NSHTTPAlternativeServicesStorage alloc] initInMemoryStore];
 	s->_credentials = [NSURLCredentialStorage new];
 	s->_cache = [[NSURLCache alloc] initWithMemoryCapacity:512000 diskCapacity:0 diskPath:nil];
 	return s;
@@ -90,7 +93,7 @@ static NSURLSessionConfiguration *blank(Class c)
 	s->_identifier = _identifier; s->_cachePolicy = _cachePolicy; s->_requestTimeout = _requestTimeout; s->_resourceTimeout = _resourceTimeout; s->_service = _service;
 	s->_cellular = _cellular; s->_expensive = _expensive; s->_constrained = _constrained; s->_waits = _waits; s->_discretionary = _discretionary; s->_launchEvents = _launchEvents;
 	s->_pipelining = _pipelining; s->_setCookies = _setCookies; s->_proxies = _proxies; s->_headers = _headers; s->_cookiePolicy = _cookiePolicy; s->_cookies = _cookies;
-	s->_credentials = _credentials; s->_cache = _cache; s->_perHost = _perHost; s->_protocols = _protocols; s->_hsts = _hsts;
+	s->_credentials = _credentials; s->_cache = _cache; s->_perHost = _perHost; s->_protocols = _protocols; s->_hsts = _hsts; s->_alternatives = _alternatives;
 	s->_tlsLowest = _tlsLowest; s->_tlsHighest = _tlsHighest;
 	return s;
 }
@@ -130,6 +133,8 @@ static NSURLSessionConfiguration *blank(Class c)
 - (void)setHTTPMaximumConnectionsPerHost:(NSInteger)v { _perHost = v; }
 - (NSHTTPCookieStorage *)HTTPCookieStorage { return _cookies; }
 - (_NSHSTSStorage *)_hstsStorage { return _hsts; }
+- (_NSHTTPAlternativeServicesStorage *)_alternativeServicesStorage { return _alternatives; }
+- (void)set_alternativeServicesStorage:(_NSHTTPAlternativeServicesStorage *)v { _alternatives = v; }
 - (void)set_hstsStorage:(_NSHSTSStorage *)v { _hsts = v; }
 - (void)setHTTPCookieStorage:(NSHTTPCookieStorage *)v { _cookies = v; }
 - (NSURLCredentialStorage *)URLCredentialStorage { return _credentials; }
@@ -734,10 +739,27 @@ static void pacDone(void *info, CFArrayRef proxies, CFErrorRef error)
 	*result = proxies ? [(__bridge NSArray *)proxies copy] : @[];
 }
 
+NSString *CFNUserAgentString(void) { return [NSString stringWithFormat:@"%@ (unknown version) CFNetwork/129.20", CFNProcessName()]; }
+/* only the first preferred language: "ll-RR,ll;q=0.9" (with its script in the second place), a region filled in where the preference names none */
+NSString *CFNAcceptLanguage(void)
+{
+	NSArray *parts = [(NSString *)(NSLocale.preferredLanguages.firstObject ?: @"en") componentsSeparatedByString:@"-"];
+	NSString *language = parts[0], *script = nil, *region = nil;
+	for (NSUInteger i = 1; i < parts.count; i++)
+		if ([parts[i] length] == 4)
+			script = parts[i];
+		else
+			region = parts[i];
+	if (!region)
+		region = @{@"en": @"US", @"ja": @"JP", @"ko": @"KR", @"cs": @"CZ", @"da": @"DK", @"el": @"GR", @"sv": @"SE", @"uk": @"UA", @"he": @"IL", @"ar": @"SA",
+			@"vi": @"VN", @"nb": @"NO", @"pt": @"BR", @"ca": @"ES", @"hi": @"IN", @"zh": [script isEqual:@"Hant"] ? @"TW" : @"CN"}[language] ?: language.uppercaseString;
+	return [NSString stringWithFormat:@"%@-%@,%@;q=0.9", language, region, script ? [NSString stringWithFormat:@"%@-%@", language, script] : language];
+}
+
 /* the proxy to use, or nil for none */
 - (NSDictionary *)_cfnProxyFor:(NSURL *)url
 {
-	NSDictionary *settings = _session->_configuration->_proxies;
+	NSDictionary *settings = _session->_configuration->_proxies ?: CFNOverrideProxySettings();
 	if (!settings)
 		settings = CFBridgingRelease(CFNetworkCopySystemProxySettings());
 	if (!settings)
@@ -792,7 +814,7 @@ static void pacDone(void *info, CFArrayRef proxies, CFErrorRef error)
 		ifMissing(k, [extra[k] description]);
 	ifMissing(@"Host", host);
 	ifMissing(@"Accept", @"*/*");
-	ifMissing(@"User-Agent", [NSString stringWithFormat:@"%@ (unknown version) CFNetwork/129.20", CFNProcessName()]);
+	ifMissing(@"User-Agent", CFNUserAgentString());
 	if (_socket) {
 		_socketKey = CFNSocketKey();
 		ifMissing(@"Upgrade", @"websocket");
@@ -803,7 +825,7 @@ static void pacDone(void *info, CFArrayRef proxies, CFErrorRef error)
 		if (_socketProtocols.count)
 			ifMissing(@"Sec-WebSocket-Protocol", [_socketProtocols componentsJoinedByString:@", "]);
 	}
-	ifMissing(@"Accept-Language", [NSLocale.preferredLanguages.firstObject lowercaseString] ?: @"en");
+	ifMissing(@"Accept-Language", CFNAcceptLanguage());
 	ifMissing(@"Accept-Encoding", @"gzip, deflate");
 	ifMissing(@"Connection", @"keep-alive");
 	if (absolute)
@@ -2521,6 +2543,14 @@ static NSURLSession *sharedSession;
 	[_queue addOperationWithBlock:^{ h(tasks); }];
 }
 - (void)flushWithCompletionHandler:(void (^)(void))h { [_queue addOperationWithBlock:h]; }
+/* connections kept for a next request are dropped; the HTTP/2 ones take no new requests */
+- (void)_cfnCloseIdle
+{
+	@synchronized (self) {
+		[_idle removeAllObjects];
+		[_two removeAllObjects];
+	}
+}
 - (void)resetWithCompletionHandler:(void (^)(void))h
 {
 	[_configuration->_cache removeAllCachedResponses];

@@ -2,6 +2,8 @@
  * NSURLProtectionSpace, NSURLCredential and NSURLAuthenticationChallenge.  Ours, BSD-2-Clause; behaviour as macOS 26.7.2 (framework/test/urltest.m).
  */
 #import "URLInternal.h"
+
+CFNKeychainCalls CFNKeychain = { 0, SecItemCopyMatching, SecItemAdd, SecItemUpdate, SecItemDelete };
 #import <Security/Security.h>
 
 #ifndef CFN_TEST
@@ -238,7 +240,7 @@ static NSArray *keyAttributes(NSDictionary *query)
 	q[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitAll;
 	q[(__bridge id)kSecReturnAttributes] = @YES;
 	CFTypeRef found = NULL;
-	if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &found) || !found)
+	if (CFNKeychain.copyMatching((__bridge CFDictionaryRef)q, &found) || !found)
 		return @[];
 	return CFBridgingRelease(found);
 }
@@ -267,7 +269,7 @@ static NSURLCredential *keyCredential(NSURLProtectionSpace *s, NSDictionary *ite
 		q[(__bridge id)kSecAttrSecurityDomain] = item[(__bridge id)kSecAttrSecurityDomain];
 	q[(__bridge id)kSecReturnData] = @YES;
 	CFTypeRef data = NULL;
-	if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &data) || !data)
+	if (CFNKeychain.copyMatching((__bridge CFDictionaryRef)q, &data) || !data)
 		return nil;
 	NSString *password = [[NSString alloc] initWithData:CFBridgingRelease(data) encoding:NSUTF8StringEncoding];
 	return [NSURLCredential credentialWithUser:user password:password
@@ -296,19 +298,19 @@ static BOOL keyStore(NSURLProtectionSpace *s, NSURLCredential *c, BOOL isDefault
 	add[(__bridge id)kSecValueData] = password;
 	if (isDefault)
 		add[(__bridge id)kSecAttrComment] = @"default";
-	OSStatus e = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+	OSStatus e = CFNKeychain.add((__bridge CFDictionaryRef)add, NULL);
 	if (e == errSecDuplicateItem) {
 		NSMutableDictionary *change = [@{(__bridge id)kSecValueData: password} mutableCopy];
 		if (isDefault)
 			change[(__bridge id)kSecAttrComment] = @"default";
-		e = SecItemUpdate((__bridge CFDictionaryRef)q, (__bridge CFDictionaryRef)change);
+		e = CFNKeychain.update((__bridge CFDictionaryRef)q, (__bridge CFDictionaryRef)change);
 	}
 	if (e)
 		return NO;
 	if (isDefault)
 		for (NSDictionary *item in keyItems(s))
 			if ([item[(__bridge id)kSecAttrComment] isEqual:@"default"] && ![item[(__bridge id)kSecAttrAccount] isEqual:c.user])
-				SecItemUpdate((__bridge CFDictionaryRef)keyOf(s, item[(__bridge id)kSecAttrAccount]), (__bridge CFDictionaryRef)@{(__bridge id)kSecAttrComment: @""});
+				CFNKeychain.update((__bridge CFDictionaryRef)keyOf(s, item[(__bridge id)kSecAttrAccount]), (__bridge CFDictionaryRef)@{(__bridge id)kSecAttrComment: @""});
 	return YES;
 }
 
@@ -478,7 +480,7 @@ static NSURLProtectionSpace *keySpace(NSDictionary *item)
 					NSMutableDictionary *q = keyOf(space, credential.user);
 					if (item[(__bridge id)kSecAttrSecurityDomain])
 						q[(__bridge id)kSecAttrSecurityDomain] = item[(__bridge id)kSecAttrSecurityDomain];
-					SecItemDelete((__bridge CFDictionaryRef)q);
+					CFNKeychain.remove((__bridge CFDictionaryRef)q);
 				}
 		NSURLProtectionSpace *k = [self _cfnKey:space];
 		if (k) {
