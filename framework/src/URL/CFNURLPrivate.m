@@ -128,6 +128,7 @@ CFIndex CFCachedURLResponseGetStoragePolicy(CFTypeRef c) { return ((__bridge NSC
 @public
 	NSHTTPCookieStorage *_cookies;
 	NSURLCache *_cache;
+	_NSHSTSStorage *_hsts;
 }
 @end
 @implementation CFNStorageSession
@@ -140,6 +141,7 @@ CFTypeRef _CFURLStorageSessionCreate(CFAllocatorRef a, CFStringRef identifier, C
 	NSString *file = [NSHomeDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"Library/HTTPStorages/%@.binarycookies", name]];
 	s->_cookies = [[NSHTTPCookieStorage alloc] _initCFNFile:file];
 	s->_cache = [[NSURLCache alloc] initWithMemoryCapacity:512000 diskCapacity:20000000 diskPath:name];
+	s->_hsts = [[_NSHSTSStorage alloc] initInMemoryStore];
 	return OUT(s);
 }
 CFTypeRef _CFURLStorageSessionCopyCookieStorage(CFAllocatorRef a, CFTypeRef session) { return OUT(((__bridge CFNStorageSession *)session)->_cookies); }
@@ -154,4 +156,21 @@ void _CFURLRequestSetStorageSession(CFTypeRef r, CFTypeRef session)
 {
 	CFNStorageSession *s = (__bridge CFNStorageSession *)session;
 	[REQ(r) _cfnSetProperty:s ? s->_cookies : nil forKey:CFN_COOKIE_STORAGE];
+}
+
+/* no session: the process's own store */
+static _NSHSTSStorage *hstsOf(CFTypeRef session)
+{
+	return session ? ((__bridge CFNStorageSession *)session)->_hsts : [_NSHSTSStorage sharedPersistentStore];
+}
+Boolean _CFNetworkIsKnownHSTSHostWithSession(CFURLRef url, CFTypeRef session)
+{
+	NSString *host = ((__bridge NSURL *)url).host;
+	return host && [hstsOf(session) shouldPromoteHostToHTTPS:host];
+}
+void _CFNetworkResetHSTS(CFURLRef url, CFTypeRef session)
+{
+	NSString *host = ((__bridge NSURL *)url).host;
+	if (host)
+		[hstsOf(session) resetHSTSForHost:host];
 }

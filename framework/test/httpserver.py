@@ -244,6 +244,10 @@ class H(BaseHTTPRequestHandler):
             self.send(200, ("client %s" % dict(x[0] for x in who.get("subject", ())).get("commonName", "-")).encode(), text)
         elif p == "/h2port":
             self.send(200, str(H.h2_port).encode(), text)
+        elif p.startswith("/sts"):	# /sts?max-age=100;includeSubDomains
+            import urllib.parse
+            value = urllib.parse.unquote(p.partition("?")[2])
+            self.send(200, b"secured" if hasattr(self.connection, "getpeercert") else b"plain", text + ([("Strict-Transport-Security", value)] if value else []))
         elif p == "/hello":
             self.send(200, b"hello", text)
         elif p == "/echo":

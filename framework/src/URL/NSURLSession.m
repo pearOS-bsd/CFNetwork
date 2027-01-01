@@ -35,6 +35,7 @@ const float NSURLSessionTaskPriorityDefault = 0.5, NSURLSessionTaskPriorityLow =
 	BOOL _cellular, _expensive, _constrained, _waits, _discretionary, _launchEvents, _pipelining, _setCookies;
 	NSDictionary *_proxies, *_headers;
 	NSHTTPCookieAcceptPolicy _cookiePolicy;
+	_NSHSTSStorage *_hsts;
 	NSHTTPCookieStorage *_cookies;
 	NSURLCredentialStorage *_credentials;
 	NSURLCache *_cache;
@@ -63,6 +64,7 @@ static NSURLSessionConfiguration *blank(Class c)
 	NSURLSessionConfiguration *s = blank(self);
 	s->_cookies = [NSHTTPCookieStorage sharedHTTPCookieStorage];
 	s->_cache = [NSURLCache sharedURLCache];
+	s->_hsts = [_NSHSTSStorage sharedPersistentStore];
 	s->_credentials = [NSURLCredentialStorage sharedCredentialStorage];
 	return s;
 }
@@ -70,6 +72,7 @@ static NSURLSessionConfiguration *blank(Class c)
 {
 	NSURLSessionConfiguration *s = blank(self);
 	s->_cookies = [[NSHTTPCookieStorage alloc] _initCFNFile:nil];
+	s->_hsts = [[_NSHSTSStorage alloc] initInMemoryStore];
 	s->_credentials = [NSURLCredentialStorage new];
 	s->_cache = [[NSURLCache alloc] initWithMemoryCapacity:512000 diskCapacity:0 diskPath:nil];
 	return s;
@@ -87,7 +90,7 @@ static NSURLSessionConfiguration *blank(Class c)
 	s->_identifier = _identifier; s->_cachePolicy = _cachePolicy; s->_requestTimeout = _requestTimeout; s->_resourceTimeout = _resourceTimeout; s->_service = _service;
 	s->_cellular = _cellular; s->_expensive = _expensive; s->_constrained = _constrained; s->_waits = _waits; s->_discretionary = _discretionary; s->_launchEvents = _launchEvents;
 	s->_pipelining = _pipelining; s->_setCookies = _setCookies; s->_proxies = _proxies; s->_headers = _headers; s->_cookiePolicy = _cookiePolicy; s->_cookies = _cookies;
-	s->_credentials = _credentials; s->_cache = _cache; s->_perHost = _perHost; s->_protocols = _protocols;
+	s->_credentials = _credentials; s->_cache = _cache; s->_perHost = _perHost; s->_protocols = _protocols; s->_hsts = _hsts;
 	s->_tlsLowest = _tlsLowest; s->_tlsHighest = _tlsHighest;
 	return s;
 }
@@ -126,6 +129,8 @@ static NSURLSessionConfiguration *blank(Class c)
 - (NSInteger)HTTPMaximumConnectionsPerHost { return _perHost; }
 - (void)setHTTPMaximumConnectionsPerHost:(NSInteger)v { _perHost = v; }
 - (NSHTTPCookieStorage *)HTTPCookieStorage { return _cookies; }
+- (_NSHSTSStorage *)_hstsStorage { return _hsts; }
+- (void)set_hstsStorage:(_NSHSTSStorage *)v { _hsts = v; }
 - (void)setHTTPCookieStorage:(NSHTTPCookieStorage *)v { _cookies = v; }
 - (NSURLCredentialStorage *)URLCredentialStorage { return _credentials; }
 - (void)setURLCredentialStorage:(NSURLCredentialStorage *)v { _credentials = v; }
@@ -172,6 +177,8 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	NSURLSessionTaskTransactionMetrics *_transaction;	/* the one being made */
 	NSDate *_began;
 	NSUInteger _redirects;
+	BOOL _overridden;		/* a certificate the system does not trust was let through */
+	BOOL _refused;			/* a bad certificate of a host that asked for TLS */
 	CFNSocket *_socket;		/* a WebSocket task */
 	CFNLink *_socketLink;		/* its connection once the server has switched */
 	NSData *_socketRest;
@@ -586,8 +593,15 @@ NSData *_CFN_createNewResumeDataWithExtractor(NSData *data, NSString *name)
 		NSURLSessionAuthChallengeDisposition disposition = [self _cfnAskConnection:space bySession:bySession credential:&credential];
 		if (disposition == NSURLSessionAuthChallengeCancelAuthenticationChallenge)
 			return NSURLErrorCancelled;
-		if (disposition == NSURLSessionAuthChallengeUseCredential && credential)
-			return 0;
+		if (disposition == NSURLSessionAuthChallengeUseCredential && credential) {
+			/* an answer sent over a certificate that was only let through teaches nothing about HSTS */
+			_overridden = !SecTrustEvaluateWithError(trust, NULL);
+			/* for a host that asked for TLS the delegate is heard but cannot let a bad certificate through (macOS tries, and asks, twice) */
+			if (!_overridden || ![session->_configuration->_hsts shouldPromoteHostToHTTPS:host])
+				return 0;
+			NSURLCredential *again = nil;
+			[self _cfnAskConnection:space bySession:bySession credential:&again];
+		}
 	}
 	CFErrorRef error = NULL;
 	if (SecTrustEvaluateWithError(trust, &error))
@@ -598,7 +612,8 @@ NSData *_CFN_createNewResumeDataWithExtractor(NSData *data, NSString *name)
 	_streamDomain = kCFStreamErrorDomainSSL;
 	_streamError = why == errSecCertificateExpired ? errSSLCertExpired : why == errSecHostNameMismatch ? errSSLHostNameMismatch : errSSLXCertChainInvalid;
 	_trust = (__bridge id)trust;
-	return NSURLErrorServerCertificateUntrusted;
+	_refused = [session->_configuration->_hsts shouldPromoteHostToHTTPS:host];
+	return _refused ? NSURLErrorSecureConnectionFailed : NSURLErrorServerCertificateUntrusted;
 }
 
 /* the server asked for a certificate (handshake done or not): 0 to go on, CFN_AGAIN to connect again, else the NSURLError */
@@ -1439,7 +1454,7 @@ out:
 		}
 	}
 	/* nothing came back through the proxy */
-	if (proxyFailure && error && !c.connected && (error == NSURLErrorCannotConnectToHost || error == NSURLErrorSecureConnectionFailed || error == NSURLErrorNetworkConnectionLost)) {
+	if (proxyFailure && !_refused && error && !c.connected && (error == NSURLErrorCannotConnectToHost || error == NSURLErrorSecureConnectionFailed || error == NSURLErrorNetworkConnectionLost)) {
 		error = proxyFailure;
 		_streamDomain = 4;
 		_streamError = proxyStream;
@@ -1995,6 +2010,15 @@ static BOOL storable(NSHTTPURLResponse *r)
 		if (fresh_)
 			_lost = 0;
 		fresh_ = NO;
+		/* a host that asked for TLS is spoken to over TLS, without a word to the delegate */
+		if ([q.URL.scheme caseInsensitiveCompare:@"http"] == NSOrderedSame && [config->_hsts shouldPromoteHostToHTTPS:q.URL.host]) {
+			NSURLComponents *parts = [NSURLComponents componentsWithURL:q.URL resolvingAgainstBaseURL:YES];
+			parts.scheme = @"https";
+			if (parts.port.intValue == 80)
+				parts.port = @443;
+			q.URL = parts.URL;
+			@synchronized (self) { _current = [q copy]; }
+		}
 		[self _cfnBegin:q];
 		code = [self _cfnExchange:q body:body response:&response data:&data wire:&wire];
 		_transaction->_response = response;
@@ -2029,6 +2053,9 @@ static BOOL storable(NSHTTPURLResponse *r)
 			int64_t all = body.length;
 			[session->_queue addOperationWithBlock:^{ [delegate URLSession:session task:self didSendBodyData:all totalBytesSent:all totalBytesExpectedToSend:all]; }];
 		}
+		NSString *strict = CFNHeaderValue(response.allHeaderFields, @"Strict-Transport-Security");
+		if (strict && [q.URL.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame && !_overridden)
+			[config->_hsts handleSTSHeader:strict forURL:q.URL];
 		NSHTTPCookieStorage *jar = [q _cfnProperty:CFN_COOKIE_STORAGE] ?: config->_cookies;
 		if (q.HTTPShouldHandleCookies && config->_setCookies && jar)
 			[jar setCookies:[NSHTTPCookie cookiesWithResponseHeaderFields:response.allHeaderFields forURL:q.URL] forURL:q.URL mainDocumentURL:q.mainDocumentURL ?: q.URL];

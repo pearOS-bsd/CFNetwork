@@ -15,6 +15,7 @@
 #define _NSURLFTPProtocol PEAR_NSURLFTPProtocol
 #define _NSURLFileProtocol PEAR_NSURLFileProtocol
 #define NSAboutURLProtocol PEARNSAboutURLProtocol
+#define _NSHSTSStorage PEAR_NSHSTSStorage
 #define CFNProtocolLoad PEARProtocolLoad
 #endif
 
@@ -45,6 +46,15 @@ NSString *CFNCanonicalHeader(NSString *name);
 - (id)_cfnProperty:(NSString *)key;
 - (void)_cfnSetProperty:(id)value forKey:(NSString *)key;
 - (void)_cfnSetPipelining:(BOOL)v;
+@end
+
+@interface _NSHSTSStorage : NSObject
++ (instancetype)sharedPersistentStore;
+- (instancetype)initInMemoryStore;
+- (instancetype)initPersistentStoreWithURL:(NSURL *)folder;
+- (void)handleSTSHeader:(NSString *)header forURL:(NSURL *)url;
+- (BOOL)shouldPromoteHostToHTTPS:(NSString *)host;
+- (void)resetHSTSForHost:(NSString *)host;
 @end
 
 @interface _NSURLAppSSOProtocol : NSURLProtocol

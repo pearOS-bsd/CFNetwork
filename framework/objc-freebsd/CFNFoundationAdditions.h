@@ -34,6 +34,7 @@ extern NSString *const NSLocalizedRecoverySuggestionErrorKey, *const NSURLErrorF
 - (NSString *)percentEncodedPath;
 - (NSString *)percentEncodedQuery;
 @property (copy) NSString *scheme;
+@property (copy) NSNumber *port;
 @property (readonly) NSURL *URL;
 @end
 
