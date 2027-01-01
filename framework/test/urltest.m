@@ -2851,8 +2851,47 @@ static void nshost(void)
 }
 
 
+/* URLTEST_TRACE=1: where every thread of a program that hangs is, when it is told to end (the threads of the work queue take no signals: their frames are walked) */
+#include <execinfo.h>
+#include <mach/mach.h>
+#include <pthread.h>
+static void stuck(int signal_)
+{
+	thread_act_array_t threads;
+	mach_msg_type_number_t n = 0;
+	task_threads(mach_task_self(), &threads, &n);
+	for (unsigned i = 0; i < n; i++) {
+		x86_thread_state64_t state;
+		mach_msg_type_number_t count = x86_THREAD_STATE64_COUNT;
+		if (threads[i] == mach_thread_self() || thread_get_state(threads[i], x86_THREAD_STATE64, (thread_state_t)&state, &count))
+			continue;
+		void *frames[64];
+		int depth = 0;
+		frames[depth++] = (void *)state.__rip;
+		for (uintptr_t *frame = (uintptr_t *)state.__rbp; frame && depth < 40; frame = (uintptr_t *)frame[0]) {
+			uintptr_t pair[2];
+			vm_size_t got = 0;
+			if (vm_read_overwrite(mach_task_self(), (vm_address_t)frame, sizeof(pair), (vm_address_t)pair, &got) || got != sizeof(pair) || pair[0] <= (uintptr_t)frame) {
+				if (got == sizeof(pair))
+					frames[depth++] = (void *)pair[1];
+				break;
+			}
+			frames[depth++] = (void *)pair[1];
+		}
+		fprintf(stderr, "-- thread %u\n", i);
+		backtrace_symbols_fd(frames, depth, 2);
+	}
+	void *frames[64];
+	fprintf(stderr, "-- the thread told to end\n");
+	backtrace_symbols_fd(frames, backtrace(frames, 64), 2);
+	fflush(stdout);
+	_exit(99);
+}
+
 int main(int argc, char **argv)
 {
+	if (getenv("URLTEST_TRACE"))
+		signal(SIGTERM, stuck);
 	@autoreleasepool {
 		if (argc < 4) { fprintf(stderr, "usage: urltest system|ours PORT SECTION [TLSPORT PROXYPORT SOCKSPORT]\n"); return 2; }
 		if (argc >= 7) { tlsPort = atoi(argv[4]); proxyPort = atoi(argv[5]); socksPort = atoi(argv[6]); }
