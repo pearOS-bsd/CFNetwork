@@ -19,7 +19,7 @@ typedef enum { nw_interface_subtype_other = 0, nw_interface_subtype_wifi_awdl = 
 typedef enum { nw_path_status_invalid = 0, nw_path_status_satisfied = 1, nw_path_status_unsatisfied = 2, nw_path_status_satisfiable = 3 } nw_path_status_t;
 typedef enum { nw_resolver_status_invalid = 0, nw_resolver_status_in_progress = 1, nw_resolver_status_complete = 2 } nw_resolver_status_t;
 typedef void (^nw_resolver_update_block_t)(nw_resolver_status_t status, nw_array_t endpoints);
-typedef struct { struct in6_addr data; uint32_t length; } nw_nat64_prefix_t;	// length in bytes (/96 is 12)
+typedef struct { uint32_t length; uint8_t data[12]; } nw_nat64_prefix_t;	// length in bytes (/96 is 12); macOS's layout
 typedef uint32_t sae_connid_t;
 typedef struct conninfo { uint32_t ci_flags; uint32_t ci_ifindex; struct sockaddr *ci_src; struct sockaddr *ci_dst; int ci_error; uint32_t ci_aux_type; void *ci_aux_data; } conninfo_t;
 

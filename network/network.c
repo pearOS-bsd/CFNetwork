@@ -560,11 +560,21 @@ static void embed_positions(uint32_t length, int at[4]) {
 
 static bool prefix_length_valid(uint32_t length) { return (length >= 4 && length <= 8) || length == 12; }
 
+// Addresses macOS does not translate: never the special ones; the private ones not behind the well-known prefix 64:ff9b::/96.
+static bool translatable(const nw_nat64_prefix_t *prefix, uint32_t a) {
+	static const nw_nat64_prefix_t well_known = { 12, { 0, 0x64, 0xff, 0x9b } };
+	if ((a >> 24) == 0 || (a >> 24) == 127 || (a >> 8) == 0xc05863 || (a >> 16) == 0xa9fe || (a >> 3) == (0xc0000000 >> 3) || (a >> 28) == 0xe || a == 0xffffffff)
+		return false;
+	if (memcmp(prefix, &well_known, sizeof(well_known))) return true;
+	return (a >> 22) != (0x64400000 >> 22) && (a >> 16) != 0xc0a8 && (a >> 24) != 10 && (a >> 20) != 0xac1;
+}
+
 bool nw_nat64_synthesize_v6(const nw_nat64_prefix_t *prefix, const struct in_addr *ipv4, struct in6_addr *ipv6) {
 	int at[4];
-	if (!prefix || !ipv4 || !ipv6 || !prefix_length_valid(prefix->length)) return false;
+	if (!prefix || !ipv4 || !ipv6 || !translatable(prefix, ntohl(ipv4->s_addr))) return false;
 	memset(ipv6, 0, sizeof(*ipv6));
-	memcpy(ipv6, &prefix->data, prefix->length);
+	if (!prefix_length_valid(prefix->length)) return false;
+	memcpy(ipv6, prefix->data, prefix->length);
 	embed_positions(prefix->length, at);
 	for (int i = 0; i < 4; i++) ipv6->s6_addr[at[i]] = ((const uint8_t *)ipv4)[i];
 	return true;
@@ -588,7 +598,7 @@ int32_t nw_nat64_copy_prefixes(uint32_t *interface_index, nw_nat64_prefix_t **pr
 			embed_positions(lengths[l], at);
 			if (b[at[0]] != 192 || b[at[1]] != 0 || b[at[2]] != 0 || (b[at[3]] != 170 && b[at[3]] != 171)) continue;
 			nw_nat64_prefix_t one = { .length = lengths[l] };
-			memcpy(&one.data, b, lengths[l]);
+			memcpy(one.data, b, lengths[l]);
 			bool seen = false;
 			for (int32_t k = 0; k < count; k++) seen |= !memcmp(&found[k], &one, sizeof(one));
 			nw_nat64_prefix_t *more = seen ? NULL : realloc(found, (size_t)(count + 1) * sizeof(*found));
