@@ -10,9 +10,9 @@ the proxy functions Apple's release lacks are in `src/Proxies/ProxyAPI.inc` (BSD
     sh framework/build.sh [OUTDIR]        # macOS, or FreeBSD with the header tree of dyld/tools/sdk (no Mac needed)
     sh framework/test/run.sh OUTDIR       # on a Mac or pearOS: the same program on the system's framework and on ours
 
-CI builds on FreeBSD and compares on macOS 26.  611 of the 953 names macOS 26.7.2 exports are defined; of the 572 names other images of the dyld cache import,
-131 are not.  So the framework is **not** the image's default yet.  In place of Apple's (`DYLD_FRAMEWORK_PATH`) every urltest section equals macOS 26.7.2 on a
-Mac; on pearOS (2027-01-01) the same, except that loads waited for on a run loop with a time limit can hang there (see below).
+CI builds on FreeBSD and compares on macOS 26.  649 of the 953 names macOS 26.7.2 exports are defined; of the 572 names other images of the dyld cache import,
+97 are not.  The image uses it by default (`wsbsd_cfnetwork` in `pearos.conf`).  In place of Apple's (`DYLD_FRAMEWORK_PATH`) every urltest section equals macOS 26.7.2 on a
+Mac; on pearOS (2027-01-01) the login window, the desktop and the applications of the image start with it.
 
 Also there: the C interface of requests, responses, cookie storages, caches and storage sessions, public suffixes (`upstream/publicsuffix`), WebSocket tasks,
 task metrics and HTTP Strict Transport Security (`_NSHSTSStorage`).
