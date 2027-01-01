@@ -2019,6 +2019,135 @@ static void private(void)
 	P(@"storage %d", j != NULL);
 }
 
+static NSString *textAt(NSString *path)
+{
+	__block NSString *text = nil;
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	[[[NSURLSession sharedSession] dataTaskWithURL:U(path) completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+		text = [[NSString alloc] initWithData:d ?: [NSData data] encoding:NSUTF8StringEncoding];
+		dispatch_semaphore_signal(done);
+	}] resume];
+	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+	return text;
+}
+
+/* ---- resume data of download tasks ---- */
+@interface Resumed : NSObject <NSURLSessionDownloadDelegate> {
+@public
+	dispatch_semaphore_t wrote, done;
+	BOOL seen, quiet;
+}
+@end
+@implementation Resumed
+- (instancetype)init
+{
+	if ((self = [super init])) {
+		wrote = dispatch_semaphore_create(0);
+		done = dispatch_semaphore_create(0);
+	}
+	return self;
+}
+- (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)t didWriteData:(int64_t)n totalBytesWritten:(int64_t)all totalBytesExpectedToWrite:(int64_t)expected
+{
+	if (!seen) {
+		seen = YES;
+		if (!quiet)
+			P(@"  wrote, expected %lld", expected);
+		dispatch_semaphore_signal(wrote);
+	}
+}
+- (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)t didResumeAtOffset:(int64_t)offset expectedTotalBytes:(int64_t)total
+{
+	P(@"  resumed at %lld of %lld", offset, total);
+}
+- (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)t didFinishDownloadingToURL:(NSURL *)u
+{
+	NSData *d = [NSData dataWithContentsOfURL:u];
+	const uint8_t *b = d.bytes;
+	BOOL right = YES;
+	for (NSUInteger i = 0; i < d.length; i++)
+		right &= b[i] == (uint8_t)i;
+	P(@"  finished %lu bytes, right %d, status %ld", (unsigned long)d.length, right, (long)((NSHTTPURLResponse *)t.response).statusCode);
+}
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e
+{
+	P(@"  complete %@ %ld, resume data in the error %d, received %lld", e.domain, (long)e.code, e.userInfo[NSURLSessionDownloadTaskResumeData] != nil, t.countOfBytesReceived);
+	if (e.userInfo[NSURLSessionDownloadTaskResumeData])
+		objc_setAssociatedObject(self, "data", e.userInfo[NSURLSessionDownloadTaskResumeData], OBJC_ASSOCIATION_RETAIN);
+	dispatch_semaphore_signal(done);
+}
+@end
+
+/* the archive: what the property list holds, and what a secure unarchiver makes of it */
+static void showResume(NSData *data)
+{
+	NSPropertyListFormat format = 0;
+	NSDictionary *p = [NSPropertyListSerialization propertyListWithData:data options:0 format:&format error:NULL];
+	P(@"  format %lu archiver %@ top %@", (unsigned long)format, p[@"$archiver"], [[[p[@"$top"] allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@" "]);
+	NSKeyedUnarchiver *u = [[NSKeyedUnarchiver alloc] initForReadingFromData:data error:NULL];
+	NSDictionary *d = [u decodeObjectOfClasses:[NSSet setWithArray:@[[NSDictionary class], [NSString class], [NSNumber class], [NSData class], [NSDate class], [NSURLRequest class], [NSArray class]]] forKey:@"NSKeyedArchiveRootObjectKey"];
+	[u finishDecoding];
+	for (NSString *k in [d.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+		id v = d[k];
+		if ([v isKindOfClass:[NSData class]]) {
+			/* the objects inside are each system's own coding: the key they are under is compared, the request through _CFN_requestFromResumeData */
+			NSDictionary *inner = [NSPropertyListSerialization propertyListWithData:v options:0 format:NULL error:NULL];
+			P(@"  %@ = data: archive, top %@", k, [[inner[@"$top"] allKeys] componentsJoinedByString:@" "]);
+		} else if ([k isEqual:@"NSURLSessionResumeInfoTempFileName"])
+			P(@"  %@ = %@ length %lu", k, [v substringToIndex:MIN((NSUInteger)18, [v length])], (unsigned long)[v length]);
+		else
+			P(@"  %@ = %@ (%@)", k, portless([v description]), [v isKindOfClass:[NSNumber class]] ? @"number" : [v isKindOfClass:[NSString class]] ? @"string" : NSStringFromClass([v class]));
+	}
+}
+
+static void resume(void)
+{
+	NSURLRequest *(*from)(NSData *) = priv("_CFN_requestFromResumeData");
+	NSData *(*renamed)(NSData *, NSString *) = priv("_CFN_createNewResumeDataWithExtractor");
+	for (NSString *path in @[@"/ranged", @"/ranged-noetag", @"/ranged-noranges", @"/ranged-plain", @"/ranged-changed", @"/ranged-cut"]) {
+		P(@"== %@", path);
+		Resumed *d = [Resumed new];
+		NSURLSession *s = [C(@"NSURLSession") sessionWithConfiguration:[C(@"NSURLSessionConfiguration") ephemeralSessionConfiguration] delegate:d delegateQueue:nil];
+		NSURLSessionDownloadTask *t = [s downloadTaskWithURL:U(path)];
+		[t resume];
+		dispatch_semaphore_wait(d->wrote, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+		__block NSData *data = nil;
+		if ([path isEqual:@"/ranged-cut"]) {
+			dispatch_semaphore_wait(d->done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+			data = objc_getAssociatedObject(d, "data");
+		} else {
+			[NSThread sleepForTimeInterval:0.3];
+			dispatch_semaphore_t got = dispatch_semaphore_create(0);
+			[t cancelByProducingResumeData:^(NSData *r) {
+				data = r;
+				dispatch_semaphore_signal(got);
+			}];
+			dispatch_semaphore_wait(got, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+			dispatch_semaphore_wait(d->done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+		}
+		P(@"  resume data %d", data != nil);
+		if (!data) {
+			textAt(@"/rangelog");
+			continue;
+		}
+		showResume(data);
+		NSURLRequest *q = from(data);
+		P(@"  request from it %@ %@", q.HTTPMethod, portless(q.URL.absoluteString));
+		NSData *other = renamed(data, @"other-name.tmp");
+		P(@"  renamed %d", other != nil);
+		if (other && [path isEqual:@"/ranged"])
+			showResume(other);
+		d->seen = NO;
+		d->quiet = NO;
+		NSURLSessionDownloadTask *again = [s downloadTaskWithResumeData:data];
+		P(@"  task %@ original %@ received %lld", again.originalRequest.HTTPMethod, portless(again.originalRequest.URL.path ?: @"-"), again.countOfBytesReceived);
+		[again resume];
+		dispatch_semaphore_wait(d->done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+		P(@"  server saw:\n%@", textAt(@"/rangelog"));
+		[s invalidateAndCancel];
+	}
+}
+
 /* ---- NSNetService, NSNetServiceBrowser: a service of this run is published, found, resolved and watched on this computer */
 @interface Net : NSObject <NSNetServiceDelegate, NSNetServiceBrowserDelegate> {
 @public
@@ -2200,7 +2329,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }, @"private": ^{ private(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }, @"private": ^{ private(); }, @"resume": ^{ resume(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

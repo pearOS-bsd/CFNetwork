@@ -198,6 +198,13 @@ enum { KIND_DATA, KIND_UPLOAD, KIND_DOWNLOAD };
 	NSUInteger _taken, _shown;		/* body bytes used up, and given to the delegate */
 	z_stream *_z;
 	BOOL _deflated;
+	/* resume data of a download */
+	NSDictionary *_resume;		/* what the task was made from */
+	NSData *_have;			/* the bytes of the earlier task, while the server may continue them */
+	int64_t _offset;		/* how many of them the answer continues */
+	NSMutableData *_partial;	/* the body of the current answer as far as it has come */
+	NSHTTPURLResponse *_partialResponse;
+	void (^_producer)(NSData *);
 }
 @end
 
@@ -252,6 +259,57 @@ static void streamsTo(NSString *host, UInt32 port, CFReadStreamRef *in, CFWriteS
 	CFRelease(h);
 }
 
+/* ---- resume data: a keyed archive of a dictionary, the file of what has come in the temporary directory ---- */
+
+static NSString *const resumeURL = @"NSURLSessionDownloadURL", *const resumeBytes = @"NSURLSessionResumeBytesReceived",
+	*const resumeCurrent = @"NSURLSessionResumeCurrentRequest", *const resumeOriginal = @"NSURLSessionResumeOriginalRequest",
+	*const resumeAnswer = @"NSURLSessionResumeResponse", *const resumeTag = @"NSURLSessionResumeEntityTag",
+	*const resumeFile = @"NSURLSessionResumeInfoTempFileName", *const resumeVersion = @"NSURLSessionResumeInfoVersion",
+	*const resumeDate = @"NSURLSessionResumeServerDownloadDate",
+	*const resumeRoot = @"NSKeyedArchiveRootObjectKey";	/* the text, not the value of the constant of that name */
+
+static NSData *archived(id object)
+{
+	NSKeyedArchiver *a = [[NSKeyedArchiver alloc] initRequiringSecureCoding:YES];
+	[a encodeObject:object forKey:resumeRoot];
+	return a.encodedData;
+}
+
+static id unarchived(NSData *data, NSSet *classes)
+{
+	if (![data isKindOfClass:[NSData class]])
+		return nil;
+	NSKeyedUnarchiver *u = [[NSKeyedUnarchiver alloc] initForReadingFromData:data error:NULL];
+	id object = [u decodeObjectOfClasses:classes forKey:resumeRoot];
+	[u finishDecoding];
+	return object;
+}
+
+static NSDictionary *resumeInfo(NSData *data)
+{
+	NSDictionary *d = unarchived(data, [NSSet setWithObjects:[NSDictionary class], [NSString class], [NSNumber class], [NSData class], nil]);
+	return [d isKindOfClass:[NSDictionary class]] ? d : nil;
+}
+
+static NSURLRequest *resumeRequest(NSDictionary *d, NSString *key)
+{
+	return unarchived(d[key], [NSSet setWithObjects:[NSURLRequest class], [NSMutableURLRequest class], nil]);
+}
+
+NSURLRequest *_CFN_requestFromResumeData(NSData *data)
+{
+	return resumeRequest(resumeInfo(data), resumeCurrent);
+}
+
+NSData *_CFN_createNewResumeDataWithExtractor(NSData *data, NSString *name)
+{
+	NSMutableDictionary *d = [resumeInfo(data) mutableCopy];
+	if (!d)
+		return nil;
+	d[@"NSURLSessionResumeExtractor"] = name;
+	return archived(d);
+}
+
 @implementation NSURLSessionTask
 - (NSUInteger)taskIdentifier { return _identifier; }
 - (NSURLRequest *)originalRequest { return _original; }
@@ -301,6 +359,65 @@ static void streamsTo(NSString *host, UInt32 port, CFReadStreamRef *in, CFWriteS
 	}
 	if (start)
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ [self _cfnRun]; });
+}
+
+/* a task that stops with part of an answer: what a later task needs to ask for the rest, if the server gave something to tell the file by */
+- (NSData *)_cfnResumeData
+{
+	NSHTTPURLResponse *r = _partialResponse;
+	if (_kind != KIND_DOWNLOAD || !r || ![_current.HTTPMethod isEqual:@"GET"] || (r.statusCode != 200 && r.statusCode != 206)
+			|| CFNHeaderValue(r.allHeaderFields, @"Content-Encoding"))
+		return nil;
+	NSString *tag = CFNHeaderValue(r.allHeaderFields, @"ETag"), *date = CFNHeaderValue(r.allHeaderFields, @"Last-Modified");
+	NSMutableData *all = [NSMutableData data];
+	if (_offset)
+		[all appendData:_have];
+	[all appendData:_partial ?: [NSData data]];
+	if ((!tag && !date) || !all.length)
+		return nil;
+	NSString *name = [NSString stringWithFormat:@"CFNetworkDownload_%@.tmp", [[NSUUID.UUID.UUIDString substringToIndex:6] stringByReplacingOccurrencesOfString:@"-" withString:@"x"]];
+	if (![all writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:name] atomically:NO])
+		return nil;
+	NSMutableDictionary *d = [@{resumeURL: _original.URL.absoluteString, resumeBytes: @((long long)all.length), resumeCurrent: archived(_current),
+		resumeOriginal: archived(_original), resumeAnswer: [NSKeyedArchiver archivedDataWithRootObject:r requiringSecureCoding:YES error:NULL],
+		resumeFile: name, resumeVersion: @6} mutableCopy];
+	d[resumeTag] = tag;
+	d[resumeDate] = date;
+	return archived(d);
+}
+
+/* the request of a task made from resume data asks for the rest, if the bytes are still there */
+- (void)_cfnContinue:(NSMutableURLRequest *)q
+{
+	NSString *name = _resume[resumeFile];
+	if (![name isKindOfClass:[NSString class]])
+		return;
+	NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name.lastPathComponent];
+	_have = [NSData dataWithContentsOfFile:path];
+	[NSFileManager.defaultManager removeItemAtPath:path error:NULL];
+	NSString *validator = _resume[resumeTag] ?: _resume[resumeDate];
+	if (!_have.length || !validator) {
+		_have = nil;
+		return;
+	}
+	[q setValue:[NSString stringWithFormat:@"bytes=%lu-", (unsigned long)_have.length] forHTTPHeaderField:@"Range"];
+	[q setValue:validator forHTTPHeaderField:@"If-Range"];
+}
+
+/* the answer to it has arrived: 206 continues the bytes, anything else starts again */
+- (void)_cfnResumed:(NSHTTPURLResponse *)r
+{
+	if (!_resume || (r.statusCode != 200 && r.statusCode != 206))
+		return;
+	_offset = r.statusCode == 206 ? _have.length : 0;
+	if (!_offset)
+		_have = nil;
+	NSURLSession *session = _session;
+	id delegate = session->_delegate;
+	if (!_handler && [delegate respondsToSelector:@selector(URLSession:downloadTask:didResumeAtOffset:expectedTotalBytes:)]) {
+		int64_t offset = _offset, total = r.expectedContentLength < 0 ? -1 : _offset + r.expectedContentLength;
+		[self _cfnOnQueue:^{ [delegate URLSession:session downloadTask:(NSURLSessionDownloadTask *)self didResumeAtOffset:offset expectedTotalBytes:total]; }];
+	}
 }
 
 /* on the delegate queue, waited for: the order of the callbacks is the order of the calls */
@@ -743,6 +860,12 @@ static NSData *inflateBody(NSData *in, BOOL raw)
 	_response = _early;
 	CFNSetPeerAddress(_early, _peer);
 	_expectedReceive = _early.expectedContentLength;
+	if (_resume) {
+		[self _cfnResumed:_early];
+		_shown = _received = _offset;
+		if (_expectedReceive >= 0)
+			_expectedReceive += _offset;
+	}
 	if (_kind != KIND_DOWNLOAD && [delegate respondsToSelector:@selector(URLSession:dataTask:didReceiveResponse:completionHandler:)]) {
 		__block NSURLSessionResponseDisposition what = NSURLSessionResponseAllow;
 		dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -1143,6 +1266,10 @@ send:
 		NSMutableData *raw = [NSMutableData data];
 		BOOL none = [q.HTTPMethod.uppercaseString isEqual:@"HEAD"] || status == 204 || status == 304;
 		NSString *length = CFNHeaderValue(headers, @"Content-Length");
+		if (_kind == KIND_DOWNLOAD) {	/* kept for resume data, should the answer stop here */
+			_partialResponse = _early ?: [[NSHTTPURLResponse alloc] initWithURL:q.URL statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers];
+			_partial = [CFNHeaderValue(headers, @"Transfer-Encoding").lowercaseString containsString:@"chunked"] ? raw : in;
+		}
 		if (none) {
 			keep = keep && !in.length;
 		} else if ([CFNHeaderValue(headers, @"Transfer-Encoding").lowercaseString containsString:@"chunked"]) {
@@ -1675,6 +1802,8 @@ static BOOL storable(NSHTTPURLResponse *r)
 		code = NSURLErrorResourceUnavailable;
 
 	_streams = !_handler && delegate != nil;
+	if (_resume && !code)
+		[self _cfnContinue:q];
 	CFNTrying *trying = [CFNTrying new], *proxyTrying = [CFNTrying new];
 	trying->rejected = [NSMutableSet set];
 	NSString *givenAuthorization = [q valueForHTTPHeaderField:@"Authorization"];
@@ -1804,6 +1933,17 @@ static BOOL storable(NSHTTPURLResponse *r)
 	}
 	if (_responded && !code)
 		response = _early;
+	/* the rest joins what was there */
+	if (!code && _resume) {
+		if (!_responded)
+			[self _cfnResumed:response];
+		if (_offset) {
+			NSMutableData *all = [_have mutableCopy];
+			[all appendData:data ?: [NSData data]];
+			data = all;
+			wire = all.length;
+		}
+	}
 
 	NSCachedURLResponse *offer = nil;
 	if (!code) {
@@ -1883,6 +2023,17 @@ static BOOL storable(NSHTTPURLResponse *r)
 		info[@"_NSURLErrorRelatedURLSessionTaskErrorKey"] = @[_name];
 		error = [NSError errorWithDomain:failed.domain code:failed.code userInfo:info];
 	}
+	void (^producer)(NSData *) = _producer;
+	NSData *resume = code && (producer || !_cancelled) ? [self _cfnResumeData] : nil;
+	if (resume) {
+		NSMutableDictionary *info = [error.userInfo mutableCopy];
+		info[NSURLSessionDownloadTaskResumeData] = resume;
+		error = [NSError errorWithDomain:error.domain code:error.code userInfo:info];
+	}
+	_partial = nil;
+	_producer = nil;
+	if (producer)
+		[_session->_queue addOperationWithBlock:^{ producer(resume); }];
 	id handler = _handler;
 	[self _cfnOnQueue:^{
 		self->_error = error;
@@ -1909,6 +2060,19 @@ static BOOL storable(NSHTTPURLResponse *r)
 @implementation NSURLSessionUploadTask
 @end
 @implementation NSURLSessionDownloadTask
+- (void)cancelByProducingResumeData:(void (^)(NSData *))h
+{
+	BOOL late;
+	@synchronized (self) {
+		late = _state == NSURLSessionTaskStateCompleted || _cancelled;
+		if (!late)
+			_producer = [h copy];
+	}
+	if (late)
+		h(nil);
+	else
+		[self cancel];
+}
 @end
 
 @implementation NSURLSession
@@ -2005,6 +2169,18 @@ static NSURLSession *sharedSession;
 - (NSURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)q completionHandler:(DownloadHandler)h
 {
 	return (id)[self _cfnTask:[NSURLSessionDownloadTask class] kind:KIND_DOWNLOAD request:q upload:nil handler:h];
+}
+
+- (NSURLSessionDownloadTask *)downloadTaskWithResumeData:(NSData *)d { return [self downloadTaskWithResumeData:d completionHandler:nil]; }
+- (NSURLSessionDownloadTask *)downloadTaskWithResumeData:(NSData *)d completionHandler:(DownloadHandler)h
+{
+	NSDictionary *info = resumeInfo(d);
+	NSURLRequest *current = resumeRequest(info, resumeCurrent), *original = resumeRequest(info, resumeOriginal);
+	NSURLSessionTask *t = [self _cfnTask:[NSURLSessionDownloadTask class] kind:KIND_DOWNLOAD request:current ?: original upload:nil handler:h];
+	if (original)
+		t->_original = original;
+	t->_resume = info;
+	return (id)t;
 }
 
 - (void)_cfnDone:(NSURLSessionTask *)t

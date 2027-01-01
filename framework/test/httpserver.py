@@ -32,6 +32,7 @@ CHALLENGES = {
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    ranges = []
 
     def auth(self, p, data):
         """the pages behind a password; each request is noted for /authlog"""
@@ -191,6 +192,38 @@ class H(BaseHTTPRequestHandler):
             self.send(200, H.connect.encode(), text)
         elif p == "/socks":
             self.send(200, H.socks_seen.encode(), text)
+        elif p.startswith("/ranged"):	# /ranged[-noetag|-noranges|-plain|-changed|-cut]: a body that can be had in parts
+            body = bytes(range(256)) * 1000
+            seen = ["%s: %s" % (k, v) for k, v in self.headers.items() if k.lower() in ("range", "if-range", "if-match")]
+            H.ranges.append("%s %s" % (p, "; ".join(seen) or "-"))
+            start = 0
+            m = re.match(r"bytes=(\d+)-", self.headers.get("Range") or "")
+            if m and "changed" not in p:
+                start = int(m.group(1))
+            self.send_response_only(206 if start else 200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body) - start))
+            if start:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, len(body) - 1, len(body)))
+            if "plain" not in p:
+                if "noetag" not in p:
+                    self.send_header("ETag", '"r1"')
+                self.send_header("Last-Modified", "Mon, 02 Nov 2026 10:00:00 GMT")
+            if "noranges" not in p:
+                self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            if start:
+                self.wfile.write(body[start:])
+            else:
+                self.wfile.write(body[:100000])
+                self.wfile.flush()
+                time.sleep(0.7 if "cut" in p else 3)
+                if "cut" not in p:
+                    self.wfile.write(body[100000:])
+                self.close_connection = True
+        elif p == "/rangelog":
+            self.send(200, "\n".join(H.ranges).encode(), text)
+            del H.ranges[:]
         elif p in ("/cut", "/half"):	# half of what it says, then gone or silent
             self.send_response_only(200)
             self.send_header("Content-Type", "application/octet-stream")
