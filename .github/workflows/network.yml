@@ -1,0 +1,42 @@
+name: network
+# Network.framework (network/): built on FreeBSD; network/test/network_test.c gives the same lines on Apple's framework and on ours
+on:
+  push:
+    paths: ['network/**', '.github/workflows/network.yml']
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: CFNetwork }
+      - uses: actions/checkout@v4
+        with: { repository: pearOS-bsd/dyld, path: dyld }
+      - name: Build on FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.3"
+          usesh: true
+          run: |
+            set -e
+            pkg install -y git python3 llvm21
+            export PATH="/usr/local/llvm21/bin:$PATH"
+            H=dyld/tools/sdk
+            sh $H/fetch-sources.sh /root/oss && sh $H/build-migcom.sh /root/oss && sh $H/gen-headers.sh /root/oss/inc && sh $H/assemble-sdk.sh /root/oss
+            sh $H/extend-sdk.sh /root/oss /root/oss/sdk/usr/include
+            sh CFNetwork/network/build.sh "$PWD/out"
+            tar -C out -cf network.tar Network.framework
+      - uses: actions/upload-artifact@v4
+        with: { name: Network-framework-x86_64, path: network.tar }
+  same-as-apple:
+    needs: build
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: Network-framework-x86_64 }
+      - name: The same calls on the system's framework and on ours
+        run: sh network/test/run.sh "$PWD"
