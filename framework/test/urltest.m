@@ -1606,7 +1606,15 @@ static void reuse(void)
 			if (n.intValue == 2)
 				P(@"-- nine at once, 2 a host: %lu requests on %lu connections", (unsigned long)lines.count,
 					(unsigned long)[NSSet setWithArray:connections].count);
-			else
+			/* and which of six gets a fourth or a second request: then how many requests each connection had */
+			else if (n.intValue == 0) {
+				NSCountedSet *each = [[NSCountedSet alloc] initWithArray:connections];
+				NSMutableArray *turns = [NSMutableArray array];
+				for (NSString *c in each)
+					[turns addObject:@([each countForObject:c])];
+				[turns sortUsingSelector:@selector(compare:)];
+				P(@"-- nine at once, 0 a host: %lu requests, turns per connection %@", (unsigned long)lines.count, [turns componentsJoinedByString:@" "]);
+			} else
 				P(@"-- nine at once, %@ a host:\n%@", n, [lines componentsJoinedByString:@"\n"]);
 			dispatch_semaphore_signal(done);
 		}] resume];
