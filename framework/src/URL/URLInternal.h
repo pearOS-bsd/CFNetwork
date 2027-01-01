@@ -71,6 +71,10 @@ NSString *CFNCanonicalHeader(NSString *name);
 - (void)_cfnPurgeMemory;
 @end
 
+@interface NSURLConnection (CFNRunLoops)
+- (void)_cfnSchedule:(CFRunLoopRef)loop mode:(CFStringRef)mode add:(BOOL)add;
+@end
+
 @interface NSURLSession (CFNConnections)
 - (void)_cfnCloseIdle;
 @end
@@ -156,6 +160,7 @@ Class CFNRegisteredClassFor(NSURLRequest *request);
 @end
 
 /* the cookie storage a request of the C interface is tied to */
+#define CFN_NO_CREDENTIAL_STORAGE @"_cfnNoCredentialStorage"
 #define CFN_COOKIE_STORAGE @"_CFNCookieStorage"
 @interface NSHTTPCookieStorage (CFNPrivate)
 - (instancetype)_initCFNFile:(NSString *)file;

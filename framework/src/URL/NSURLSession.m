@@ -1629,7 +1629,7 @@ static NSString *folderOf(NSURL *url)
 	t->sending = nil;
 	_authorization = nil;
 	NSURL *url = q.URL;
-	NSURLCredentialStorage *storage = _session->_configuration->_credentials;
+	NSURLCredentialStorage *storage = [_current _cfnProperty:CFN_NO_CREDENTIAL_STORAGE] ? nil : _session->_configuration->_credentials;
 	BOOL https = [url.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame;
 	for (;;) {
 		NSString *method = nil, *challenge = nil;
@@ -1701,7 +1701,7 @@ static NSString *folderOf(NSURL *url)
 		return NO;
 	NSURLProtectionSpace *space = [[NSURLProtectionSpace alloc] initWithProxyHost:_proxyHost port:_proxyPort type:NSURLProtectionSpaceHTTPSProxy realm:nil
 		authenticationMethod:NSURLAuthenticationMethodHTTPBasic];
-	NSURLCredential *proposed = t->tried ?: [_session->_configuration->_credentials defaultCredentialForProtectionSpace:space];
+	NSURLCredential *proposed = t->tried ?: [([_current _cfnProperty:CFN_NO_CREDENTIAL_STORAGE] ? nil : _session->_configuration->_credentials) defaultCredentialForProtectionSpace:space];
 	NSURLSessionAuthChallengeDisposition d = NSURLSessionAuthChallengePerformDefaultHandling;
 	NSURLCredential *given = nil, *use = nil;
 	NSHTTPURLResponse *answer = [[NSHTTPURLResponse alloc] initWithURL:_current.URL statusCode:407 HTTPVersion:@"HTTP/1.1" headerFields:@{}];

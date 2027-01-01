@@ -6,6 +6,10 @@
 #import "URLInternal.h"
 #import <CFNetwork/CFNetwork.h>
 
+@protocol CFNCredentialQuestion
+- (BOOL)connectionShouldUseCredentialStorage:(NSURLConnection *)connection;
+@end
+
 typedef void (^CFNChallengeAnswer)(NSURLSessionAuthChallengeDisposition, NSURLCredential *);
 
 /* what the delegate's calls on challenge.sender come to */
@@ -46,7 +50,7 @@ typedef void (^CFNChallengeAnswer)(NSURLSessionAuthChallengeDisposition, NSURLCr
 	NSURLSessionDataTask *_task;
 	NSOperationQueue *_queue;
 	NSOperation *_last;		/* the delegate hears one thing after another, also on a wide queue */
-	NSMutableArray *_loops;		/* [run loop, mode] */
+	NSMutableArray *_loops;		/* [run loop, mode]; a CFRunLoopRef for CFURLConnection */
 	CFRunLoopSourceRef _source;	/* keeps the run loop running while the connection waits */
 	BOOL _started, _over, _authCancelled;
 	Class _protocol;
@@ -222,22 +226,20 @@ static NSURLSession *connectionSession(void)
 - (NSURLRequest *)originalRequest { return _original; }
 - (NSURLRequest *)currentRequest { return _current; }
 
-- (void)scheduleInRunLoop:(NSRunLoop *)loop forMode:(NSRunLoopMode)mode
+- (void)_cfnSchedule:(CFRunLoopRef)loop mode:(CFStringRef)mode add:(BOOL)add
 {
 	@synchronized (self) {
-		[_loops addObject:@[loop, mode]];
+		NSArray *pair = @[(__bridge id)loop, (__bridge NSString *)mode];
+		if (add)
+			[_loops addObject:pair];
+		else
+			[_loops removeObject:pair];
 		if (_source)
-			CFRunLoopAddSource(loop.getCFRunLoop, _source, (__bridge CFStringRef)mode);
+			(add ? CFRunLoopAddSource : CFRunLoopRemoveSource)(loop, _source, mode);
 	}
 }
-- (void)unscheduleFromRunLoop:(NSRunLoop *)loop forMode:(NSRunLoopMode)mode
-{
-	@synchronized (self) {
-		[_loops removeObject:@[loop, mode]];
-		if (_source)
-			CFRunLoopRemoveSource(loop.getCFRunLoop, _source, (__bridge CFStringRef)mode);
-	}
-}
+- (void)scheduleInRunLoop:(NSRunLoop *)loop forMode:(NSRunLoopMode)mode { [self _cfnSchedule:loop.getCFRunLoop mode:(__bridge CFStringRef)mode add:YES]; }
+- (void)unscheduleFromRunLoop:(NSRunLoop *)loop forMode:(NSRunLoopMode)mode { [self _cfnSchedule:loop.getCFRunLoop mode:(__bridge CFStringRef)mode add:NO]; }
 - (void)setDelegateQueue:(NSOperationQueue *)queue
 {
 	@synchronized (self) { _queue = queue; }
@@ -259,7 +261,7 @@ static NSURLSession *connectionSession(void)
 			return;
 		}
 		for (NSArray *l in _loops) {
-			CFRunLoopRef loop = ((NSRunLoop *)l[0]).getCFRunLoop;
+			CFRunLoopRef loop = (__bridge CFRunLoopRef)l[0];
 			CFRunLoopPerformBlock(loop, (__bridge CFStringRef)l[1], live);
 			CFRunLoopWakeUp(loop);
 			break;	/* once: the block is not to run twice */
@@ -275,11 +277,11 @@ static void nothing(void *info) {}
 		_started = YES;
 		if (!_queue) {
 			if (!_loops.count)
-				[_loops addObject:@[NSRunLoop.currentRunLoop, NSDefaultRunLoopMode]];
+				[_loops addObject:@[(__bridge id)CFRunLoopGetCurrent(), NSDefaultRunLoopMode]];
 			CFRunLoopSourceContext context = { .perform = nothing };
 			_source = CFRunLoopSourceCreate(NULL, 0, &context);
 			for (NSArray *l in _loops)
-				CFRunLoopAddSource(((NSRunLoop *)l[0]).getCFRunLoop, _source, (__bridge CFStringRef)l[1]);
+				CFRunLoopAddSource((__bridge CFRunLoopRef)l[0], _source, (__bridge CFStringRef)l[1]);
 		}
 	}
 	[self _cfnDeliver:^{
@@ -293,6 +295,13 @@ static void nothing(void *info) {}
 		if ([self->_delegate respondsToSelector:@selector(connection:willSendRequest:redirectResponse:)])
 			q = [self->_delegate connection:self willSendRequest:q redirectResponse:nil];
 		if (!q || self->_over)
+			return;
+		if ([self->_delegate respondsToSelector:@selector(connectionShouldUseCredentialStorage:)] && ![(id<CFNCredentialQuestion>)self->_delegate connectionShouldUseCredentialStorage:self]) {
+			NSMutableURLRequest *m = [q mutableCopy];
+			[m _cfnSetProperty:@YES forKey:CFN_NO_CREDENTIAL_STORAGE];
+			q = m;
+		}
+		if (self->_over)
 			return;
 		self->_current = [q copy];
 		NSURLSession *session = connectionSession();

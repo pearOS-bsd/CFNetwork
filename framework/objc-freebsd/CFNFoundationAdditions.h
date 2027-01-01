@@ -46,6 +46,11 @@ extern NSString *const NSLocalizedRecoverySuggestionErrorKey, *const NSURLErrorF
 @interface NSMutableURLRequest (CFNSetters)
 - (void)setAllHTTPHeaderFields:(NSDictionary *)fields;
 - (void)setHTTPBodyStream:(NSInputStream *)stream;
+- (void)setTimeoutInterval:(NSTimeInterval)seconds;
+@end
+
+@interface NSOperationQueue (CFNDispatch)
+@property (assign) dispatch_queue_t underlyingQueue;
 @end
 
 #ifndef NSUUID_DECLARED
