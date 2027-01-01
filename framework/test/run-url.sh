@@ -53,23 +53,37 @@ bad=0
 # a server of TLS 1.3 only, for the tls13 section (Python's ssl of macOS has LibreSSL 2.8, without it)
 export TLS13PORT=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 openssl s_server -accept $TLS13PORT -tls1_3 -www -quiet -cert cert.pem -key key.pem > server13.log 2>&1 & SERVER13=$!
+# one side (system or ours) of the section $s
+side() {
+	w=$1
+	# each in its own home, so that cookies and cache are those of this run ("stored" and "cached" read what the run before them wrote)
+	case $s in stored|cached) ;; *) HOMEDIR=$(mktemp -d "$O/home-$w.XXXXXX"); echo "$HOMEDIR" > home-$w.path ;; esac
+	HOMEDIR=$(cat home-$w.path); mkdir -p "$HOMEDIR/Library/Caches"
+	serve
+	# the keychain is the user's own: these sections are run by name only, not in the list above
+	case $s in keychain|keyread) HOMEDIR=$HOME ;; esac
+	[ $s != keyread ] || CFFIXED_USER_HOME="$HOMEDIR" limit ./urltest $w $PORT keychain > /dev/null 2>&1
+	CFFIXED_USER_HOME="$HOMEDIR" limit ./urltest $w $PORT $s $TLSPORT $PROXYPORT $SOCKSPORT > $s.$w 2> $s.$w.err; echo "exit $?" >> $s.$w
+	kill $SERVER; wait $SERVER 2>/dev/null
+}
 for s in ${*:-request response cookie storage stored session delegate cache cached tls tls13 proxy auth cert h2 connection protocol local reuse download stream netservice nshost private cfurl suffix websocket metrics hsts webkit cfconnection resume}; do
 	# NSNetService is compared over our CFNetService only: over the system's, one delegate line comes or goes
 	[ $s != netservice ] || [ -n "$own" ] || { echo "netservice: skipped without CFN_OBJECTS"; continue; }
-	for w in system ours; do
-		# each in its own home, so that cookies and cache are those of this run ("stored" and "cached" read what the run before them wrote)
-		case $s in stored|cached) ;; *) HOMEDIR=$(mktemp -d "$O/home-$w.XXXXXX"); echo "$HOMEDIR" > home-$w.path ;; esac
-		HOMEDIR=$(cat home-$w.path); mkdir -p "$HOMEDIR/Library/Caches"
-		serve
-		# the keychain is the user's own: these sections are run by name only, not in the list above
-		case $s in keychain|keyread) HOMEDIR=$HOME ;; esac
-		[ $s != keyread ] || CFFIXED_USER_HOME="$HOMEDIR" limit ./urltest $w $PORT keychain > /dev/null 2>&1
-		CFFIXED_USER_HOME="$HOMEDIR" limit ./urltest $w $PORT $s $TLSPORT $PROXYPORT $SOCKSPORT > $s.$w 2> $s.$w.err; echo "exit $?" >> $s.$w
-		kill $SERVER; wait $SERVER 2>/dev/null
+	side system
+	side ours
+	# Apple's classes do not always behave the same (on a loaded machine: a second connection where one was kept, a client certificate not sent, a close
+	# frame that does not leave): if ours differs, ask Apple's again.  Ours is never run a second time, and the section passes only if ours is exactly
+	# what Apple's classes printed.
+	again=0
+	until n=$(diff $s.system $s.ours | grep -c "^[<>]"); [ "$n" = 0 ]; do
+		diff $s.system $s.ours | head -30
+		[ $again -lt 3 ] || break
+		again=$((again + 1))
+		echo "$s: $n differ, running the system's classes again ($again of 3)"
+		side system
 	done
-	n=$(diff $s.system $s.ours | grep -c "^[<>]")
 	echo "$s: $(wc -l < $s.system | tr -d ' ') lines, $n differ"
-	[ "$n" = 0 ] || { bad=1; diff $s.system $s.ours | head -30; }
+	[ "$n" = 0 ] || bad=1
 done
 # the passwords one side kept, read by the other
 if [ -f keyread.system ]; then
