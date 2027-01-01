@@ -65,6 +65,14 @@ side() {
 	[ $s != keyread ] || CFFIXED_USER_HOME="$HOMEDIR" limit ./urltest $w $PORT keychain > /dev/null 2>&1
 	CFFIXED_USER_HOME="$HOMEDIR" limit ./urltest $w $PORT $s $TLSPORT $PROXYPORT $SOCKSPORT > $s.$w 2> $s.$w.err; echo "exit $?" >> $s.$w
 	kill $SERVER; wait $SERVER 2>/dev/null
+	cp server.log $s.$w.srv
+}
+# why a side's connections failed, as the server saw it (a handshake it refused) and as the program said on stderr
+why() {
+	for w in system ours; do
+		grep -i -E "ssl[.a-z]*error" $s.$w.srv | sort | uniq -c | head -5 | sed "s/^/$s $w server: /"
+		head -5 $s.$w.err | sed "s/^/$s $w stderr: /"
+	done
 }
 for s in ${*:-request response cookie storage stored session delegate cache cached tls tls13 proxy auth cert h2 connection protocol local reuse download stream netservice nshost private cfurl suffix websocket metrics hsts webkit cfconnection resume}; do
 	# NSNetService is compared over our CFNetService only: over the system's, one delegate line comes or goes
@@ -77,6 +85,7 @@ for s in ${*:-request response cookie storage stored session delegate cache cach
 	again=0
 	until n=$(diff $s.system $s.ours | grep -c "^[<>]"); [ "$n" = 0 ]; do
 		diff $s.system $s.ours | head -30
+		why
 		[ $again -lt 3 ] || break
 		again=$((again + 1))
 		echo "$s: $n differ, running the system's classes again ($again of 3)"
