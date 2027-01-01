@@ -2019,6 +2019,158 @@ static void private(void)
 	P(@"storage %d", j != NULL);
 }
 
+/* ---- the C interface of requests, responses, cookie storages, caches and storage sessions */
+#define F(ret, name, ...) ret (*name)(__VA_ARGS__) = priv(#name)
+static NSString *headerLine(NSDictionary *d) { return d.count ? dictLine(d) : (d ? @"empty" : @"none"); }
+
+static void cfurl(void)
+{
+	F(CFTypeRef, CFHTTPMessageCreateResponse, CFAllocatorRef, CFIndex, CFStringRef, CFStringRef);
+	F(void, CFHTTPMessageSetHeaderFieldValue, CFTypeRef, CFStringRef, CFStringRef);
+	F(CFStringRef, CFHTTPMessageCopyRequestMethod, CFTypeRef);
+	F(CFURLRef, CFHTTPMessageCopyRequestURL, CFTypeRef);
+	F(CFDictionaryRef, CFHTTPMessageCopyAllHeaderFields, CFTypeRef);
+	F(CFDataRef, CFHTTPMessageCopyBody, CFTypeRef);
+	F(CFTypeRef, CFURLRequestCreate, CFAllocatorRef, NSURL *, CFIndex, double, NSURL *);
+	F(CFTypeRef, CFURLRequestCreateMutable, CFAllocatorRef, NSURL *, CFIndex, double, NSURL *);
+	F(CFTypeRef, CFURLRequestCreateCopy, CFAllocatorRef, CFTypeRef);
+	F(CFTypeRef, CFURLRequestCreateMutableCopy, CFAllocatorRef, CFTypeRef);
+	F(CFURLRef, CFURLRequestGetURL, CFTypeRef);
+	F(CFDictionaryRef, CFURLRequestCopyAllHTTPHeaderFields, CFTypeRef);
+	F(void, CFURLRequestSetHTTPHeaderFieldValue, CFTypeRef, NSString *, NSString *);
+	F(void, CFURLRequestAppendHTTPHeaderFieldValue, CFTypeRef, NSString *, NSString *);
+	F(void, CFURLRequestSetMultipleHTTPHeaderFields, CFTypeRef, NSDictionary *);
+	F(void, CFURLRequestSetHTTPRequestMethod, CFTypeRef, NSString *);
+	F(void, CFURLRequestSetHTTPRequestBody, CFTypeRef, NSData *);
+	F(CFTypeRef, CFURLRequestCopyHTTPRequest, CFTypeRef);
+	F(CFIndex, CFURLRequestGetRequestPriority, CFTypeRef);
+	F(void, CFURLRequestSetRequestPriority, CFTypeRef, CFIndex);
+	F(CFDictionaryRef, CFURLRequestGetProxySettings, CFTypeRef);
+	F(void, CFURLRequestSetProxySettings, CFTypeRef, NSDictionary *);
+	F(CFDictionaryRef, CFURLRequestGetSSLProperties, CFTypeRef);
+	F(void, CFURLRequestSetSSLProperties, CFTypeRef, NSDictionary *);
+
+	NSURL *url = U(@"http://example.com/a");
+	CFTypeRef r = CFURLRequestCreate(NULL, url, 1, 7, U(@"http://main.example/"));
+	NSURLRequest *o = (__bridge NSURLRequest *)r;
+	P(@"create %@ %lu %g %@ %@ mutable %d", CFURLRequestGetURL(r), (unsigned long)o.cachePolicy, o.timeoutInterval, o.mainDocumentURL, o.HTTPMethod, [o isKindOfClass:C(@"NSMutableURLRequest")]);
+	P(@"headers %@ priority %ld proxy %d ssl %d", headerLine(CFBridgingRelease(CFURLRequestCopyAllHTTPHeaderFields(r))), (long)CFURLRequestGetRequestPriority(r),
+		CFURLRequestGetProxySettings(r) != NULL, CFURLRequestGetSSLProperties(r) != NULL);
+	CFTypeRef m = CFURLRequestCreateMutableCopy(NULL, r);
+	CFURLRequestSetHTTPHeaderFieldValue(m, @"x-one", @"1");
+	CFURLRequestAppendHTTPHeaderFieldValue(m, @"X-One", @"2");
+	CFURLRequestSetMultipleHTTPHeaderFields(m, @{@"accept": @"a/b", @"X-Two": @"2"});
+	CFURLRequestSetHTTPRequestMethod(m, @"PUT");
+	CFURLRequestSetHTTPRequestBody(m, [@"body" dataUsingEncoding:NSUTF8StringEncoding]);
+	CFURLRequestSetRequestPriority(m, 3);
+	CFURLRequestSetProxySettings(m, @{@"p": @1});
+	CFURLRequestSetSSLProperties(m, @{@"s": @2});
+	NSURLRequest *om = (__bridge NSURLRequest *)m;
+	P(@"headers %@", headerLine(CFBridgingRelease(CFURLRequestCopyAllHTTPHeaderFields(m))));
+	P(@"method %@ body %lu priority %ld proxy %@ ssl %@", om.HTTPMethod, (unsigned long)om.HTTPBody.length, (long)CFURLRequestGetRequestPriority(m),
+		[(__bridge NSDictionary *)CFURLRequestGetProxySettings(m) description].length ? @"set" : @"none", CFURLRequestGetSSLProperties(m) ? @"set" : @"none");
+	CFTypeRef c = CFURLRequestCreateCopy(NULL, m);
+	P(@"copy %@ %ld", ((__bridge NSURLRequest *)c).HTTPMethod, (long)CFURLRequestGetRequestPriority(c));
+	CFTypeRef h = CFURLRequestCopyHTTPRequest(m);
+	P(@"message %@ %@ %@ body %lu", h ? CFBridgingRelease(CFHTTPMessageCopyRequestMethod(h)) : nil, h ? CFBridgingRelease(CFHTTPMessageCopyRequestURL(h)) : nil,
+		h ? headerLine(CFBridgingRelease(CFHTTPMessageCopyAllHeaderFields(h))) : nil, h ? (unsigned long)[CFBridgingRelease(CFHTTPMessageCopyBody(h)) length] : 0);
+	CFTypeRef e = CFURLRequestCreateMutable(NULL, url, 0, 60, NULL);
+	P(@"create mutable %@ %g", ((__bridge NSURLRequest *)e).HTTPMethod, ((__bridge NSURLRequest *)e).timeoutInterval);
+
+	F(CFTypeRef, CFURLResponseCreate, CFAllocatorRef, NSURL *, NSString *, int64_t, NSString *, CFIndex);
+	F(CFTypeRef, CFURLResponseCreateWithHTTPResponse, CFAllocatorRef, NSURL *, CFTypeRef, CFIndex);
+	F(CFURLRef, CFURLResponseGetURL, CFTypeRef);
+	F(NSString *, CFURLResponseGetMIMEType, CFTypeRef);
+	F(void, CFURLResponseSetMIMEType, CFTypeRef, NSString *);
+	F(CFTypeID, CFURLResponseGetTypeID, void);
+	CFTypeRef a = CFURLResponseCreate(NULL, url, @"text/x", 12, @"utf-8", 0);
+	NSURLResponse *oa = (__bridge NSURLResponse *)a;
+	P(@"response %@ %@ %lld %@ type %d", CFURLResponseGetURL(a), CFURLResponseGetMIMEType(a), oa.expectedContentLength, oa.textEncodingName, CFGetTypeID(a) == CFURLResponseGetTypeID());
+	CFURLResponseSetMIMEType(a, @"image/png");
+	P(@"mime %@ %@", CFURLResponseGetMIMEType(a), oa.MIMEType);
+	CFTypeRef reply = CFHTTPMessageCreateResponse(NULL, 404, NULL, kCFHTTPVersion1_1);
+	CFHTTPMessageSetHeaderFieldValue(reply, CFSTR("content-type"), CFSTR("text/html; charset=latin1"));
+	CFHTTPMessageSetHeaderFieldValue(reply, CFSTR("Content-Length"), CFSTR("5"));
+	CFTypeRef b = CFURLResponseCreateWithHTTPResponse(NULL, url, reply, 0);
+	NSHTTPURLResponse *ob = (__bridge NSHTTPURLResponse *)b;
+	P(@"http %ld %@ %@ %lld %@ type %d", (long)ob.statusCode, ob.MIMEType, ob.textEncodingName, ob.expectedContentLength, headerLine(ob.allHeaderFields), CFGetTypeID(b) == CFURLResponseGetTypeID());
+
+	F(CFTypeRef, _CFURLStorageSessionCreate, CFAllocatorRef, NSString *, NSDictionary *);
+	F(CFTypeRef, _CFURLStorageSessionCopyCookieStorage, CFAllocatorRef, CFTypeRef);
+	F(CFTypeRef, _CFURLStorageSessionCopyCache, CFAllocatorRef, CFTypeRef);
+	F(CFTypeRef, CFHTTPCookieCreateWithProperties, CFAllocatorRef, NSDictionary *);
+	F(CFIndex, CFHTTPCookieStorageGetCookieAcceptPolicy, CFTypeRef);
+	F(void, CFHTTPCookieStorageSetCookieAcceptPolicy, CFTypeRef, int);
+	F(CFArrayRef, CFHTTPCookieStorageCopyCookies, CFTypeRef);
+	F(CFArrayRef, CFHTTPCookieStorageCopyCookiesForURL, CFTypeRef, NSURL *, Boolean);
+	F(void, CFHTTPCookieStorageSetCookie, CFTypeRef, CFTypeRef);
+	F(void, CFHTTPCookieStorageDeleteCookie, CFTypeRef, CFTypeRef);
+	F(void, CFHTTPCookieStorageDeleteAllCookies, CFTypeRef);
+	F(CFTypeRef, _CFHTTPCookieStorageGetDefault, CFAllocatorRef);
+	F(CFTypeRef, CFURLRequestCopyHTTPCookieStorage, CFTypeRef);
+	F(void, CFURLRequestSetHTTPCookieStorage, CFTypeRef, CFTypeRef);
+	F(void, _CFURLRequestSetStorageSession, CFTypeRef, CFTypeRef);
+	CFTypeRef session = _CFURLStorageSessionCreate(NULL, ours ? @"cfurl.ours" : @"cfurl.system", nil);
+	CFTypeRef jar = _CFURLStorageSessionCopyCookieStorage(NULL, session);
+	P(@"session %d jar %d policy %ld", session != NULL, jar != NULL, jar ? (long)CFHTTPCookieStorageGetCookieAcceptPolicy(jar) : 0);
+	CFHTTPCookieStorageDeleteAllCookies(jar);
+	CFTypeRef k = CFHTTPCookieCreateWithProperties(NULL, @{NSHTTPCookieName: @"n", NSHTTPCookieValue: @"v", NSHTTPCookieDomain: @"example.com", NSHTTPCookiePath: @"/"});
+	CFTypeRef k2 = CFHTTPCookieCreateWithProperties(NULL, @{NSHTTPCookieName: @"s", NSHTTPCookieValue: @"w", NSHTTPCookieDomain: @"example.com", NSHTTPCookiePath: @"/", NSHTTPCookieSecure: @YES});
+	P(@"cookie %d %d %d", k != NULL, k2 != NULL, CFHTTPCookieCreateWithProperties(NULL, @{NSHTTPCookieName: @"n"}) != NULL);
+	CFHTTPCookieStorageSetCookie(jar, k);
+	CFHTTPCookieStorageSetCookie(jar, k2);
+	NSArray *all = CFBridgingRelease(CFHTTPCookieStorageCopyCookies(jar));
+	NSArray *open = CFBridgingRelease(CFHTTPCookieStorageCopyCookiesForURL(jar, U(@"http://example.com/x"), 0));
+	NSArray *secure = CFBridgingRelease(CFHTTPCookieStorageCopyCookiesForURL(jar, U(@"http://example.com/x"), 1));
+	NSArray *tls = CFBridgingRelease(CFHTTPCookieStorageCopyCookiesForURL(jar, U(@"https://example.com/x"), 0));
+	P(@"stored %lu for http %lu with secure %lu for https %lu", (unsigned long)all.count, (unsigned long)open.count, (unsigned long)secure.count, (unsigned long)tls.count);
+	CFHTTPCookieStorageDeleteCookie(jar, k);
+	P(@"left %lu", (unsigned long)[CFBridgingRelease(CFHTTPCookieStorageCopyCookies(jar)) count]);
+	CFHTTPCookieStorageDeleteAllCookies(jar);
+	P(@"left %lu", (unsigned long)[CFBridgingRelease(CFHTTPCookieStorageCopyCookies(jar)) count]);
+	CFHTTPCookieStorageSetCookieAcceptPolicy(jar, 1);
+	CFHTTPCookieStorageSetCookie(jar, k);
+	P(@"policy %ld stored %lu", (long)CFHTTPCookieStorageGetCookieAcceptPolicy(jar), (unsigned long)[CFBridgingRelease(CFHTTPCookieStorageCopyCookies(jar)) count]);
+	CFHTTPCookieStorageSetCookieAcceptPolicy(jar, 2);
+	CFTypeRef d = _CFHTTPCookieStorageGetDefault(NULL);
+	P(@"default %d", d != NULL);
+	CFTypeRef none = CFURLRequestCopyHTTPCookieStorage(e);
+	CFURLRequestSetHTTPCookieStorage(e, jar);
+	CFTypeRef set = CFURLRequestCopyHTTPCookieStorage(e);
+	_CFURLRequestSetStorageSession(m, session);
+	CFTypeRef via = CFURLRequestCopyHTTPCookieStorage(m);
+	P(@"request storage %d %d %d", none != NULL, set == jar, via != NULL);
+
+	F(CFTypeRef, CFURLCacheCopySharedURLCache, void);
+	F(CFIndex, CFURLCacheMemoryCapacity, CFTypeRef);
+	F(void, CFURLCacheSetMemoryCapacity, CFTypeRef, CFIndex);
+	F(void, CFURLCacheSetDiskCapacity, CFTypeRef, CFIndex);
+	F(void, CFURLCacheRemoveAllCachedResponses, CFTypeRef);
+	F(CFTypeRef, CFURLCacheCopyResponseForRequest, CFTypeRef, CFTypeRef);
+	F(CFIndex, CFCachedURLResponseGetStoragePolicy, CFTypeRef);
+	F(CFTypeRef, CFCachedURLResponseGetWrappedResponse, CFTypeRef);
+	CFTypeRef cache = CFURLCacheCopySharedURLCache();
+	NSURLCache *oc = [C(@"NSURLCache") sharedURLCache];
+	P(@"shared %d capacity %ld", cache != NULL, (long)CFURLCacheMemoryCapacity(cache));
+	CFURLCacheSetMemoryCapacity(cache, 100000);
+	CFURLCacheSetDiskCapacity(cache, 200000);
+	P(@"capacity %ld %lu %lu", (long)CFURLCacheMemoryCapacity(cache), (unsigned long)oc.memoryCapacity, (unsigned long)oc.diskCapacity);
+	NSURLRequest *q = [C(@"NSURLRequest") requestWithURL:url];
+	NSCachedURLResponse *kept = [[C(@"NSCachedURLResponse") alloc] initWithResponse:(__bridge NSURLResponse *)b data:[@"x" dataUsingEncoding:NSUTF8StringEncoding]];
+	[oc storeCachedResponse:kept forRequest:q];
+	usleep(300000);
+	CFTypeRef found = CFURLCacheCopyResponseForRequest(cache, (__bridge CFTypeRef)q);
+	P(@"cached %d", found != NULL);
+	if (found) {
+		CFTypeRef wrapped = CFCachedURLResponseGetWrappedResponse(found);
+		P(@"policy %ld wrapped %@", (long)CFCachedURLResponseGetStoragePolicy(found), wrapped ? (__bridge NSURL *)CFURLResponseGetURL(wrapped) : nil);
+	}
+	CFURLCacheRemoveAllCachedResponses(cache);
+	usleep(300000);
+	P(@"cached %d", CFURLCacheCopyResponseForRequest(cache, (__bridge CFTypeRef)q) != NULL);
+}
+#undef F
+
 static NSString *textAt(NSString *path)
 {
 	__block NSString *text = nil;
@@ -2329,7 +2481,7 @@ int main(int argc, char **argv)
 		ours = !strcmp(argv[1], "ours");
 		base = [NSString stringWithFormat:@"http://127.0.0.1:%s", argv[2]];
 		NSDictionary *sections = @{@"request": ^{ request(); }, @"response": ^{ response(); }, @"cookie": ^{ cookie(); }, @"storage": ^{ storage(); }, @"stored": ^{ stored(); },
-			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }, @"private": ^{ private(); }, @"resume": ^{ resume(); }};
+			@"session": ^{ session(); }, @"delegate": ^{ delegate(); }, @"cache": ^{ cache(); }, @"cached": ^{ cached(); }, @"tls": ^{ tls(); }, @"tls13": ^{ tls13(); }, @"proxy": ^{ proxy(); }, @"public": ^{ public(); }, @"auth": ^{ auth(); }, @"cert": ^{ cert(); }, @"h2": ^{ two(); }, @"connection": ^{ connection(); }, @"protocol": ^{ protocol(); }, @"local": ^{ local(); }, @"reuse": ^{ reuse(); }, @"download": ^{ download(); }, @"stream": ^{ stream(); }, @"keychain": ^{ keychain(); }, @"keyread": ^{ keyread(); }, @"netservice": ^{ netservice(); }, @"nshost": ^{ nshost(); }, @"private": ^{ private(); }, @"cfurl": ^{ cfurl(); }, @"resume": ^{ resume(); }};
 		void (^run)(void) = sections[@(argv[3])];
 		if (!run) return 2;
 		run();

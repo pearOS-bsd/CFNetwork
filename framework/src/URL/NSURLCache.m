@@ -114,7 +114,7 @@ static NSURLResponse *responseFromBlob(NSData *d)
 {
 	if ((self = [super init])) {
 		_memoryCapacity = memory;
-		_diskCapacity = disk;
+		_diskCapacity = disk && disk < CFN_MIN_DISK ? CFN_MIN_DISK : disk;
 		NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
 		_folder = path.absolutePath ? [path copy] : [[caches stringByAppendingPathComponent:CFNProcessName()] stringByAppendingPathComponent:path ?: @""];
 		_memory = [NSMutableDictionary dictionary];
@@ -131,15 +131,20 @@ static NSURLResponse *responseFromBlob(NSData *d)
 
 static NSURLCache *shared;
 
-+ (NSURLCache *)sharedURLCache
+/* made on first use; its capacities are those of the interface that asked first */
+static NSURLCache *sharedCache(NSUInteger memory, NSUInteger disk)
 {
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
-		if (!shared)
-			shared = [[NSURLCache alloc] initWithMemoryCapacity:512000 diskCapacity:20000000 diskPath:nil];
+		if (!shared) {
+			shared = [[NSURLCache alloc] initWithMemoryCapacity:memory diskCapacity:disk diskPath:nil];
+			shared->_diskCapacity = disk;
+		}
 	});
 	return shared;
 }
++ (NSURLCache *)sharedURLCache { return sharedCache(512000, 20000000); }
++ (NSURLCache *)_cfnSharedForCFURLCache { return sharedCache(4 << 20, CFN_MIN_DISK); }
 + (void)setSharedURLCache:(NSURLCache *)c { shared = c; }
 
 /* on the queue */
@@ -341,7 +346,12 @@ static NSData *column(sqlite3_stmt *s, int i)
 - (NSUInteger)memoryCapacity { return _memoryCapacity; }
 - (NSUInteger)diskCapacity { return _diskCapacity; }
 - (void)setMemoryCapacity:(NSUInteger)c { dispatch_sync(_queue, ^{ self->_memoryCapacity = c; }); }
-- (void)setDiskCapacity:(NSUInteger)c { dispatch_sync(_queue, ^{ self->_diskCapacity = c; }); }
+/* 0, or at least the smallest size a disk cache has: other values are not taken */
+- (void)setDiskCapacity:(NSUInteger)c
+{
+	if (!c || c >= CFN_MIN_DISK)
+		dispatch_sync(_queue, ^{ self->_diskCapacity = c; });
+}
 - (NSUInteger)currentMemoryUsage { __block NSUInteger u; dispatch_sync(_queue, ^{ u = self->_memoryUsage; }); return u; }
 - (NSUInteger)currentDiskUsage
 {

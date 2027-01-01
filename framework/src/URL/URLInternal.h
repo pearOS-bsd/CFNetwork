@@ -29,11 +29,15 @@ NSString *CFNCanonicalHeader(NSString *name);
 @interface NSURLResponse (CFNInternal)
 - (NSDictionary *)_cfnArchive;
 - (void)_cfnSetExpectedContentLength:(long long)length;
+- (void)_cfnSetMIMEType:(NSString *)mime;
 + (NSURLResponse *)_cfnResponseFromArchive:(NSDictionary *)archive;
 @end
 
+/* the smallest disk capacity a cache takes, 20 MiB */
+#define CFN_MIN_DISK (20u << 20)
 @interface NSURLCache (CFNInternal)
 - (void)_cfnFlush;
++ (NSURLCache *)_cfnSharedForCFURLCache;
 @end
 
 /* the properties NSURLProtocol keeps with a request */
@@ -83,6 +87,12 @@ Class CFNRegisteredClassFor(NSURLRequest *request);
 
 @interface NSURLSession (CFNConnection)
 - (void)_cfnUseRegistered;
+@end
+
+/* the cookie storage a request of the C interface is tied to */
+#define CFN_COOKIE_STORAGE @"_CFNCookieStorage"
+@interface NSHTTPCookieStorage (CFNPrivate)
+- (instancetype)_initCFNFile:(NSString *)file;
 @end
 
 /* the certificate check of a server's challenge */

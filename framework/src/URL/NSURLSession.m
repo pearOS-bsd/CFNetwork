@@ -779,7 +779,7 @@ static void pacDone(void *info, CFArrayRef proxies, CFErrorRef error)
 		ifMissing(@"Content-Type", @"application/x-www-form-urlencoded");
 	if (body || [method isEqual:@"POST"] || [method isEqual:@"PUT"] || [method isEqual:@"DELETE"])
 		ifMissing(@"Content-Length", [NSString stringWithFormat:@"%lu", (unsigned long)body.length]);
-	NSHTTPCookieStorage *jar = _session->_configuration->_cookies;
+	NSHTTPCookieStorage *jar = [q _cfnProperty:CFN_COOKIE_STORAGE] ?: _session->_configuration->_cookies;
 	if (q.HTTPShouldHandleCookies && _session->_configuration->_setCookies && jar) {
 		NSDictionary *c = [NSHTTPCookie requestHeaderFieldsWithCookies:[jar cookiesForURL:url]];
 		if (c[@"Cookie"])
@@ -1875,7 +1875,7 @@ static BOOL storable(NSHTTPURLResponse *r)
 			int64_t all = body.length;
 			[session->_queue addOperationWithBlock:^{ [delegate URLSession:session task:self didSendBodyData:all totalBytesSent:all totalBytesExpectedToSend:all]; }];
 		}
-		NSHTTPCookieStorage *jar = config->_cookies;
+		NSHTTPCookieStorage *jar = [q _cfnProperty:CFN_COOKIE_STORAGE] ?: config->_cookies;
 		if (q.HTTPShouldHandleCookies && config->_setCookies && jar)
 			[jar setCookies:[NSHTTPCookie cookiesWithResponseHeaderFields:response.allHeaderFields forURL:q.URL] forURL:q.URL mainDocumentURL:q.mainDocumentURL ?: q.URL];
 		s = response.statusCode;

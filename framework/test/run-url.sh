@@ -52,7 +52,7 @@ bad=0
 # a server of TLS 1.3 only, for the tls13 section (Python's ssl of macOS has LibreSSL 2.8, without it)
 export TLS13PORT=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 openssl s_server -accept $TLS13PORT -tls1_3 -www -quiet -cert cert.pem -key key.pem > server13.log 2>&1 & SERVER13=$!
-for s in ${*:-request response cookie storage stored session delegate cache cached tls tls13 proxy auth cert h2 connection protocol local reuse download stream netservice nshost private resume}; do
+for s in ${*:-request response cookie storage stored session delegate cache cached tls tls13 proxy auth cert h2 connection protocol local reuse download stream netservice nshost private cfurl resume}; do
 	# NSNetService is compared over our CFNetService only: over the system's, one delegate line comes or goes
 	[ $s != netservice ] || [ -n "$own" ] || { echo "netservice: skipped without CFN_OBJECTS"; continue; }
 	for w in system ours; do

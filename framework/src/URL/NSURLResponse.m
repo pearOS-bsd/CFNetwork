@@ -48,6 +48,7 @@ static NSString *parameter(NSString *header, NSString *name)
 }
 - (id)copyWithZone:(NSZone *)zone { return self; }
 - (void)_cfnSetExpectedContentLength:(long long)n { _length = n; }
+- (void)_cfnSetMIMEType:(NSString *)m { _mime = [m copy]; }
 - (NSURL *)URL { return _url; }
 - (NSString *)MIMEType { return _mime; }
 - (long long)expectedContentLength { return _length; }

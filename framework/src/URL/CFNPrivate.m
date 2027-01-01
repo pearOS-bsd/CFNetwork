@@ -113,10 +113,6 @@ long long estimatedPropertyListSize(id object)
 }
 
 /* ---- cookie storages */
-@interface NSHTTPCookieStorage (CFNPrivate)
-- (instancetype)_initCFNFile:(NSString *)file;
-@end
-
 CFTypeRef CFHTTPCookieStorageCreateFromFile(CFAllocatorRef allocator, CFURLRef file, CFTypeRef parent)
 {
 	NSString *path = [(__bridge NSURL *)file absoluteURL].path;
